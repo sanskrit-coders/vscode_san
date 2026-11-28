@@ -8,7 +8,7 @@ import {
 } from './actionSupport';
 import {
   DiffPlan,
-  launchDiffSan,
+  launchOrReuseDiffSan,
   planSelection,
   resolveExecutable,
 } from './diffSanSupport';
@@ -136,9 +136,11 @@ async function handleDiffWithDiffSan(args: readonly unknown[]): Promise<void> {
   const configPath = vscode.workspace
     .getConfiguration('githubSan')
     .get<string>('diffSanExecutable');
-  const executable = resolveExecutable({ configPath, workspaceDirs: getLocalWorkspaceDirs() });
 
-  const result = await launchDiffSan(executable, plan);
+  const result = await launchOrReuseDiffSan(
+    () => resolveExecutable({ configPath, workspaceDirs: getLocalWorkspaceDirs() }),
+    plan,
+  );
   if (!result.started) {
     vscode.window.showErrorMessage(`diff_san failed: ${result.errorMessage ?? 'Unknown error'}`);
   }

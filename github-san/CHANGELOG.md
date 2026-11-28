@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+
+- Updated **Diff with `diff_san` (HEAD / Two Files)** to reuse an already-running `local-diff-san` server via `POST /api/compare` instead of spawning or restarting a new server instance.
+
 ## 1.2.0
 
 - Added **Push Submodules & Repository** (`githubSan.pushWithSubmodules`) in the SCM title bar, Explorer context menu, Commit dropdown (**Commit & Push Submodules + Repo**), and Command Palette.

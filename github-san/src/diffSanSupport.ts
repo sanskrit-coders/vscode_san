@@ -1,5 +1,7 @@
 import { spawn } from 'child_process';
 import * as fs from 'fs';
+import * as http from 'http';
+import * as https from 'https';
 import * as os from 'os';
 import * as path from 'path';
 import { findGitLocation } from './gitHubUrlResolver';
@@ -22,6 +24,13 @@ export interface LaunchResult {
   readonly errorMessage: string | null;
 }
 
+export interface ServerReuseOptions {
+  readonly registryPath?: string | null;
+  readonly fallbackUrls?: readonly string[];
+  readonly probeTimeoutMs?: number;
+  readonly compareTimeoutMs?: number;
+}
+
 export interface ExecutableResolutionOptions {
   readonly configPath?: string;
   readonly envOverride?: string;
@@ -33,6 +42,10 @@ export interface ExecutableResolutionOptions {
 const RUNNING_PREFIX = 'local-diff-san running at ';
 const RUNNING_URL_PATTERN = /local-diff-san running at (https?:\/\/\S+)/;
 const DEFAULT_STARTUP_TIMEOUT_MS = 4000;
+const APP_NAME = 'local-diff-san';
+const DEFAULT_SERVER_URL = 'http://127.0.0.1:8772/';
+const DEFAULT_PROBE_TIMEOUT_MS = 700;
+const DEFAULT_COMPARE_TIMEOUT_MS = 10000;
 
 /**
  * Builds the `local-diff-san` invocation plan for the selected filesystem paths,
@@ -126,6 +139,197 @@ export function extractRunningUrl(output: string | null | undefined): string | n
   }
   const match = RUNNING_URL_PATTERN.exec(output);
   return match ? match[1] : null;
+}
+
+/**
+ * Reuses a healthy running `local-diff-san` server if available; otherwise resolves the executable and spawns one.
+ */
+export async function launchOrReuseDiffSan(
+  executableOrResolver: string | null | (() => string | null),
+  plan: DiffPlan,
+  options: {
+    readonly startupTimeoutMs?: number;
+    readonly serverReuse?: ServerReuseOptions;
+  } = {},
+): Promise<LaunchResult> {
+  const reused = await tryReuseRunningServer(plan, options.serverReuse);
+  if (reused) {
+    return reused;
+  }
+  const executable =
+    typeof executableOrResolver === 'function' ? executableOrResolver() : executableOrResolver;
+  return launchDiffSan(executable, plan, options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS);
+}
+
+/**
+ * Probes any already-running `local-diff-san` server and sends `POST /api/compare` if compatible.
+ */
+export async function tryReuseRunningServer(
+  plan: DiffPlan,
+  options: ServerReuseOptions = {},
+): Promise<LaunchResult | null> {
+  const candidates = collectServerCandidates(options);
+  if (!candidates.length) {
+    return null;
+  }
+  const probeTimeoutMs = options.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
+  const compareTimeoutMs = options.compareTimeoutMs ?? DEFAULT_COMPARE_TIMEOUT_MS;
+
+  for (const base of candidates) {
+    const cleanBase = base.endsWith('/') ? base : `${base}/`;
+    const meta = await requestJson('GET', `${cleanBase}api/meta`, null, probeTimeoutMs);
+    if (!meta || meta.statusCode !== 200 || !meta.json || meta.json.app !== APP_NAME) {
+      continue;
+    }
+    if (plan.mode === 'HEAD_MULTI_FILES' && meta.json.supports_paths !== true) {
+      continue;
+    }
+    const payload = buildComparePayload(plan);
+    if (!payload) {
+      continue;
+    }
+    const postRes = await requestJson('POST', `${cleanBase}api/compare`, payload, compareTimeoutMs);
+    if (!postRes) {
+      continue;
+    }
+    if (postRes.statusCode >= 200 && postRes.statusCode < 300) {
+      return { started: true, url: cleanBase, errorMessage: null };
+    }
+    if (postRes.statusCode >= 400 && postRes.statusCode < 500 && postRes.statusCode !== 404) {
+      const detail =
+        postRes.json && typeof postRes.json.detail === 'string' && postRes.json.detail.trim()
+          ? postRes.json.detail
+          : `local-diff-san rejected comparison (HTTP ${postRes.statusCode})`;
+      return { started: false, url: cleanBase, errorMessage: detail };
+    }
+  }
+  return null;
+}
+
+function defaultServerRegistryPath(): string | null {
+  const envDir = process.env.DIFF_SAN_SERVER_REGISTRY_DIR?.trim();
+  if (envDir) {
+    return path.join(expandUserHome(envDir, os.homedir() || null), `${APP_NAME}.json`);
+  }
+  const home = os.homedir();
+  return home ? path.join(home, '.cache', 'diff_san', 'servers', `${APP_NAME}.json`) : null;
+}
+
+function collectServerCandidates(options: ServerReuseOptions): string[] {
+  const seenNoSlash = new Set<string>();
+  const out: string[] = [];
+  const addUrl = (rawUrl: unknown) => {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+      return;
+    }
+    const norm = rawUrl.trim().replace(/\/+$/, '');
+    if (norm && !seenNoSlash.has(norm)) {
+      seenNoSlash.add(norm);
+      out.push(`${norm}/`);
+    }
+  };
+
+  const regPath =
+    options.registryPath !== undefined ? options.registryPath : defaultServerRegistryPath();
+  if (regPath && isFileSafe(regPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8')) as { url?: unknown };
+      addUrl(parsed?.url);
+    } catch {
+      // Ignore malformed/stale registry file and try fallback candidates.
+    }
+  }
+  const fallbacks =
+    options.fallbackUrls !== undefined ? options.fallbackUrls : [DEFAULT_SERVER_URL];
+  for (const url of fallbacks) {
+    addUrl(url);
+  }
+  return out;
+}
+
+function buildComparePayload(plan: DiffPlan): Record<string, unknown> | null {
+  const args = plan.arguments;
+  switch (plan.mode) {
+    case 'HEAD_SINGLE_FILE':
+      return args.length >= 1
+        ? { mode: 'git_head', left_path: args[0], paths: [args[0]], open_browser_if_idle: true }
+        : null;
+    case 'HEAD_DIRECTORY':
+      return args.length >= 1
+        ? { mode: 'git_dir', left_path: args[0], paths: [args[0]], open_browser_if_idle: true }
+        : null;
+    case 'TWO_FILES':
+      return args.length >= 2
+        ? { mode: 'file_pair', left_path: args[0], right_path: args[1], open_browser_if_idle: true }
+        : null;
+    case 'HEAD_MULTI_FILES': {
+      const fileArgs = args[0] === '--head' ? args.slice(1) : [...args];
+      return fileArgs.length >= 1
+        ? { mode: 'git_head', paths: fileArgs, open_browser_if_idle: true }
+        : null;
+    }
+  }
+}
+
+async function requestJson(
+  method: 'GET' | 'POST',
+  urlString: string,
+  payload: Record<string, unknown> | null,
+  timeoutMs: number,
+): Promise<{ statusCode: number; json: Record<string, unknown> | null } | null> {
+  return new Promise((resolve) => {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(urlString);
+    } catch {
+      resolve(null);
+      return;
+    }
+    const transport = parsedUrl.protocol === 'https:' ? https : http;
+    const bodyStr = payload !== null ? JSON.stringify(payload) : null;
+    const headers: Record<string, string | number> = { Accept: 'application/json' };
+    if (bodyStr !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(bodyStr, 'utf8');
+    }
+    let settled = false;
+    const finish = (val: { statusCode: number; json: Record<string, unknown> | null } | null) => {
+      if (!settled) {
+        settled = true;
+        resolve(val);
+      }
+    };
+    const req = transport.request(
+      parsedUrl,
+      { method, headers, timeout: timeoutMs },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          let json: Record<string, unknown> | null = null;
+          try {
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              json = parsed as Record<string, unknown>;
+            }
+          } catch {
+            // Leave json as null for non-JSON responses.
+          }
+          finish({ statusCode: res.statusCode ?? 0, json });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      finish(null);
+    });
+    req.on('error', () => finish(null));
+    if (bodyStr !== null) {
+      req.write(bodyStr, 'utf8');
+    }
+    req.end();
+  });
 }
 
 /**

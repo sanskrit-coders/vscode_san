@@ -44,5 +44,5 @@ cd github-san
 npm install
 npm test
 npm run package
-code --install-extension build/github-san-1.2.0.vsix
+code --install-extension build/github-san-1.2.1.vsix
 ```
