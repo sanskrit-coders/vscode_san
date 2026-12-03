@@ -20,6 +20,7 @@ Visual Studio Code extension (`sanskrit-coders.github-san`) providing **Open on 
   - **1 file or folder** inside a Git repo/submodule → diffs against `HEAD` (`local-diff-san <path>`).
   - **2 selected files** → compares both side by side (`local-diff-san <left> <right>`).
   - **3+ selected files** in Git repos → diffs all selected files against `HEAD` (`local-diff-san --head <paths...>`).
+- **Markdown `<details>` Folding** (`githubSan.foldMarkdownDetails`, default `true`): Registers folding ranges for `<details>...</details>` blocks in Markdown files (including blocks with blank lines and nested `<details>` blocks) alongside VS Code's built-in heading/code-block folding.
 - Resolves `.git` pointer files (`gitdir: ...`), worktree `commondir` configs, tracking branch names (e.g. `origin/content` → `content`), detached `HEAD` commits, and UTF-8 / Devanagari path segments.
 
 ## Prerequisites (`diff_san` binaries)
@@ -36,6 +37,7 @@ pip install -e /path/to/diff_san/pull_requests -e /path/to/diff_san/local_diff
 
 - `githubSan.autoPushSubmodules`: Silently push ahead commits in initialized submodules bottom-up after a superproject push when `push.recurseSubmodules` is unset (default: `true`).
 - `githubSan.diffSanExecutable`: Optional path to `local-diff-san`. When empty, searches `DIFF_SAN_BIN`, `PATH`, workspace `.venv/bin` / `venv/bin`, `~/gitland/python_venv/bin`, `~/.local/bin`, `~/.venv/bin`, `~/venv/bin`, and `~/gitland/sanskrit-coders/diff_san/.venv/bin`.
+- `githubSan.foldMarkdownDetails`: Provide VS Code folding ranges for `<details>...</details>` blocks in Markdown files (default: `true`).
 
 ## Build, Test & Install
 
@@ -44,5 +46,5 @@ cd github-san
 npm install
 npm test
 npm run package
-code --install-extension build/github-san-1.2.1.vsix
+code --install-extension build/github-san-1.2.2.vsix
 ```

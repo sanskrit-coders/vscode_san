@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.2
+
+- Added Markdown `<details>...</details>` folding range support (`githubSan.foldMarkdownDetails`, default `true`), handling blocks with blank lines and nested `<details>` blocks alongside VS Code's built-in Markdown folding.
+
 ## 1.2.1
 
 - Updated **Diff with `diff_san` (HEAD / Two Files)** to reuse an already-running `local-diff-san` server via `POST /api/compare` instead of spawning or restarting a new server instance.

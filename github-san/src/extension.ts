@@ -13,6 +13,7 @@ import {
   resolveExecutable,
 } from './diffSanSupport';
 import { findGitLocation, LineRange, resolveGithubUrl } from './gitHubUrlResolver';
+import { computeDetailsFoldingRanges } from './markdownDetailsFolding';
 import {
   discoverSubmodulesBottomUp,
   enableGlobalRecurseSubmodules,
@@ -78,6 +79,26 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('githubSan.enableSubmoduleAutoPush', async (...args: unknown[]) => {
       await handleEnableSubmoduleAutoPush(args);
     }),
+    vscode.languages.registerFoldingRangeProvider(
+      { language: 'markdown' },
+      {
+        provideFoldingRanges(document) {
+          const enabled = vscode.workspace
+            .getConfiguration('githubSan')
+            .get<boolean>('foldMarkdownDetails', true);
+          if (!enabled) {
+            return [];
+          }
+          const lines: string[] = [];
+          for (let i = 0; i < document.lineCount; i++) {
+            lines.push(document.lineAt(i).text);
+          }
+          return computeDetailsFoldingRanges(lines).map(
+            (range) => new vscode.FoldingRange(range.start, range.end, vscode.FoldingRangeKind.Region),
+          );
+        },
+      },
+    ),
   );
 
   void setupGitExtensionIntegration(context, activeExtensionPushes);
