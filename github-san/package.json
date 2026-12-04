@@ -2,7 +2,7 @@
   "name": "github-san",
   "displayName": "Github-san tools",
   "description": "Open files and folders inside Git submodules, worktrees, and multi-root repositories on GitHub, auto-push ahead Git submodules silently when push.recurseSubmodules is unset (or enable global push.recurseSubmodules=on-demand and pre-push hook), and launch Sanskrit-aware diffs with diff_san (pip install local-diff-san; see https://github.com/sanskrit-coders/diff_san/blob/master/local_diff/README.md).",
-  "version": "1.2.2",
+  "version": "1.2.4",
   "publisher": "sanskrit-coders",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -52,6 +52,12 @@
         "icon": "$(link)"
       },
       {
+        "command": "githubSan.copyPath",
+        "title": "Copy Path",
+        "category": "Github-san",
+        "icon": "$(copy)"
+      },
+      {
         "command": "githubSan.diffWithDiffSan",
         "title": "Diff with diff_san (HEAD / Two Files)",
         "category": "Github-san",
@@ -64,10 +70,26 @@
         "icon": "$(cloud-upload)"
       },
       {
+        "command": "githubSan.commitAndPush",
+        "title": "Commit & Push",
+        "category": "Github-san",
+        "icon": "$(repo-push)"
+      },
+      {
         "command": "githubSan.enableSubmoduleAutoPush",
         "title": "Enable Git Submodule Auto-Push",
         "category": "Github-san",
         "icon": "$(gear)"
+      },
+      {
+        "command": "githubSan.nextDetailsTag",
+        "title": "Jump to Next <details> Tag",
+        "category": "Github-san"
+      },
+      {
+        "command": "githubSan.prevDetailsTag",
+        "title": "Jump to Previous <details> Tag",
+        "category": "Github-san"
       }
     ],
     "menus": {
@@ -83,6 +105,11 @@
           "command": "githubSan.diffWithDiffSan",
           "when": "resourceScheme == file",
           "group": "3_compare@10"
+        },
+        {
+          "command": "githubSan.commitAndPush",
+          "when": "resourceScheme == file",
+          "group": "7_github_san@0"
         },
         {
           "command": "githubSan.pushWithSubmodules",
@@ -102,6 +129,11 @@
       ],
       "editor/context": [
         {
+          "command": "githubSan.commitAndPush",
+          "when": "editorTextFocus && resourceScheme == file",
+          "group": "z_github_san@0"
+        },
+        {
           "command": "githubSan.diffWithDiffSan",
           "when": "editorTextFocus && resourceScheme == file",
           "group": "z_github_san@1"
@@ -115,9 +147,19 @@
           "command": "githubSan.copyUrl",
           "when": "editorTextFocus && resourceScheme == file",
           "group": "z_github_san@3"
+        },
+        {
+          "command": "githubSan.copyPath",
+          "when": "editorTextFocus && resourceScheme == file",
+          "group": "z_github_san@4"
         }
       ],
       "editor/title/context": [
+        {
+          "command": "githubSan.commitAndPush",
+          "when": "resourceScheme == file",
+          "group": "7_github_san@0"
+        },
         {
           "command": "githubSan.diffWithDiffSan",
           "when": "resourceScheme == file",
@@ -132,6 +174,11 @@
           "command": "githubSan.copyUrl",
           "when": "resourceScheme == file",
           "group": "7_github_san@3"
+        },
+        {
+          "command": "githubSan.copyPath",
+          "when": "resourceScheme == file",
+          "group": "7_github_san@4"
         }
       ],
       "scm/resourceState/context": [
@@ -179,7 +226,7 @@
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile",
     "test": "node --test out/test/*.test.js",
-    "package": "npm run compile && mkdir -p build && npx --yes @vscode/vsce package --no-dependencies -o build/github-san-1.2.2.vsix"
+    "package": "npm run compile && mkdir -p build && npx --yes @vscode/vsce package --no-dependencies -o build/github-san-1.2.4.vsix"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

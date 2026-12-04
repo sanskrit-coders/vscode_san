@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.4
+
+- Added **Commit & Push** (`githubSan.commitAndPush`) to Explorer, Editor, and Editor Tab context menus (plus Command Palette) to save, stage/commit, and push the enclosing Git repository (and any ahead submodules).
+
+## 1.2.3
+
+- Added **Jump to Next `<details>` Tag** (`githubSan.nextDetailsTag`) and **Jump to Previous `<details>` Tag** (`githubSan.prevDetailsTag`) commands for navigating between opening `<details>` tags in Markdown files.
+
 ## 1.2.2
 
 - Added Markdown `<details>...</details>` folding range support (`githubSan.foldMarkdownDetails`, default `true`), handling blocks with blank lines and nested `<details>` blocks alongside VS Code's built-in Markdown folding.

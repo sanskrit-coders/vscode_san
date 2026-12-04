@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { computeDetailsFoldingRanges } from '../markdownDetailsFolding';
+import { computeDetailsFoldingRanges, findAdjacentDetailsTag } from '../markdownDetailsFolding';
 
 test('folds <details> blocks containing blank lines', () => {
   const lines = [
@@ -86,4 +86,47 @@ test('handles </details><details> on the same line and drops unclosed blocks', (
     { start: 0, end: 2 },
     { start: 2, end: 4 },
   ]);
+});
+
+test('navigates to previous and next opening <details> tags across blocks', () => {
+  const lines = [
+    'intro',
+    '<details><summary>first</summary>',
+    '',
+    'body 1',
+    '</details>',
+    '',
+    '<details open><summary>second</summary>',
+    '```html',
+    '<details>ignored</details>',
+    '```',
+    '<details><summary>nested</summary>',
+    'body nested',
+    '</details>',
+    '</details>',
+  ];
+
+  // From inside <summary> on line 6 -> prev goes to line 1, next goes to line 10.
+  assert.deepEqual(findAdjacentDetailsTag(lines, { line: 6, character: 25 }, 'prev'), {
+    line: 1,
+    character: 0,
+  });
+  assert.deepEqual(findAdjacentDetailsTag(lines, { line: 6, character: 25 }, 'next'), {
+    line: 10,
+    character: 0,
+  });
+
+  // From body line 3 -> prev goes to line 1 (opening tag of current block), next goes to line 6.
+  assert.deepEqual(findAdjacentDetailsTag(lines, { line: 3, character: 2 }, 'prev'), {
+    line: 1,
+    character: 0,
+  });
+  assert.deepEqual(findAdjacentDetailsTag(lines, { line: 3, character: 2 }, 'next'), {
+    line: 6,
+    character: 0,
+  });
+
+  // Boundaries return null.
+  assert.equal(findAdjacentDetailsTag(lines, { line: 1, character: 0 }, 'prev'), null);
+  assert.equal(findAdjacentDetailsTag(lines, { line: 10, character: 0 }, 'next'), null);
 });

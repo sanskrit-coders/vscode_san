@@ -11,6 +11,7 @@ Visual Studio Code extension (`sanskrit-coders.github-san`) providing **Open on 
 
 ## Features
 
+- **Commit & Push** (`Github-san: Commit & Push`, available via right-click in Explorer, Editor, and Editor Tab): Saves unsaved files in the enclosing Git repository, commits staged changes (or stages all changes if none are staged), and pushes the repository (and any ahead submodules bottom-up).
 - **Push Submodules & Repository** (`Github-san: Push Submodules & Repository`, `scm/title` upload button, Explorer context, and Commit dropdown **`Commit & Push Submodules + Repo`**): Pushes all ahead initialized submodules bottom-up first and then pushes the enclosing repository.
 - **Silent Submodule Auto-Push on Unconfigured Machines** (`githubSan.autoPushSubmodules`, default `true`): Watches superproject pushes and silently pushes ahead submodule commits bottom-up when `push.recurseSubmodules` is not configured (skipping detached `HEAD` submodules cleanly).
 - **Enable Git Submodule Auto-Push** (`Github-san: Enable Git Submodule Auto-Push`): Configures `git config --global push.recurseSubmodules on-demand` and optionally installs an idempotent bottom-up `.git/hooks/pre-push` hook so VS Code's built-in push and native `git push` automatically push submodules before the parent repository.
@@ -20,7 +21,9 @@ Visual Studio Code extension (`sanskrit-coders.github-san`) providing **Open on 
   - **1 file or folder** inside a Git repo/submodule → diffs against `HEAD` (`local-diff-san <path>`).
   - **2 selected files** → compares both side by side (`local-diff-san <left> <right>`).
   - **3+ selected files** in Git repos → diffs all selected files against `HEAD` (`local-diff-san --head <paths...>`).
-- **Markdown `<details>` Folding** (`githubSan.foldMarkdownDetails`, default `true`): Registers folding ranges for `<details>...</details>` blocks in Markdown files (including blocks with blank lines and nested `<details>` blocks) alongside VS Code's built-in heading/code-block folding.
+- **Markdown `<details>` Folding & Navigation**:
+  - `githubSan.foldMarkdownDetails` (default `true`): Registers folding ranges for `<details>...</details>` blocks in Markdown files (including blocks with blank lines and nested `<details>` blocks) alongside VS Code's built-in heading/code-block folding.
+  - `githubSan.nextDetailsTag` / `githubSan.prevDetailsTag` (**Jump to Next/Previous `<details>` Tag**): Navigates directly between opening `<details>` tags while skipping tags inside code blocks/comments.
 - Resolves `.git` pointer files (`gitdir: ...`), worktree `commondir` configs, tracking branch names (e.g. `origin/content` → `content`), detached `HEAD` commits, and UTF-8 / Devanagari path segments.
 
 ## Prerequisites (`diff_san` binaries)
@@ -46,5 +49,5 @@ cd github-san
 npm install
 npm test
 npm run package
-code --install-extension build/github-san-1.2.2.vsix
+code --install-extension build/github-san-1.2.4.vsix
 ```

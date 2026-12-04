@@ -6,6 +6,7 @@ import {
   extractFilePaths,
   toLineRange,
 } from './actionSupport';
+import { commitAndPushRepo, inspectRepoCommitState } from './commitPushSupport';
 import {
   DiffPlan,
   launchOrReuseDiffSan,
@@ -13,7 +14,7 @@ import {
   resolveExecutable,
 } from './diffSanSupport';
 import { findGitLocation, LineRange, resolveGithubUrl } from './gitHubUrlResolver';
-import { computeDetailsFoldingRanges } from './markdownDetailsFolding';
+import { computeDetailsFoldingRanges, findAdjacentDetailsTag } from './markdownDetailsFolding';
 import {
   discoverSubmodulesBottomUp,
   enableGlobalRecurseSubmodules,
@@ -70,14 +71,26 @@ export function activate(context: vscode.ExtensionContext): void {
         vscode.window.showInformationMessage(`GitHub URL copied: ${url}`);
       });
     }),
+    vscode.commands.registerCommand('githubSan.copyPath', async (...args: unknown[]) => {
+      await handleCopyPath(args);
+    }),
     vscode.commands.registerCommand('githubSan.diffWithDiffSan', async (...args: unknown[]) => {
       await handleDiffWithDiffSan(args);
     }),
     vscode.commands.registerCommand('githubSan.pushWithSubmodules', async (...args: unknown[]) => {
       await handlePushWithSubmodules(args, activeExtensionPushes);
     }),
+    vscode.commands.registerCommand('githubSan.commitAndPush', async (...args: unknown[]) => {
+      await handleCommitAndPush(args, activeExtensionPushes);
+    }),
     vscode.commands.registerCommand('githubSan.enableSubmoduleAutoPush', async (...args: unknown[]) => {
       await handleEnableSubmoduleAutoPush(args);
+    }),
+    vscode.commands.registerCommand('githubSan.nextDetailsTag', () => {
+      jumpToDetailsTag('next');
+    }),
+    vscode.commands.registerCommand('githubSan.prevDetailsTag', () => {
+      jumpToDetailsTag('prev');
     }),
     vscode.languages.registerFoldingRangeProvider(
       { language: 'markdown' },
@@ -106,6 +119,32 @@ export function activate(context: vscode.ExtensionContext): void {
 
 export function deactivate(): void {}
 
+function jumpToDetailsTag(direction: 'prev' | 'next'): void {
+  const editor = vscode.window.activeTextEditor;
+  if (!editor) {
+    return;
+  }
+  const lines: string[] = [];
+  for (let i = 0; i < editor.document.lineCount; i++) {
+    lines.push(editor.document.lineAt(i).text);
+  }
+  const active = editor.selection.active;
+  const target = findAdjacentDetailsTag(
+    lines,
+    { line: active.line, character: active.character },
+    direction,
+  );
+  if (!target) {
+    return;
+  }
+  const pos = new vscode.Position(target.line, target.character);
+  editor.selection = new vscode.Selection(pos, pos);
+  editor.revealRange(
+    new vscode.Range(pos, pos),
+    vscode.TextEditorRevealType.InCenterIfOutsideViewport,
+  );
+}
+
 async function handleGithubUrlCommand(
   args: readonly unknown[],
   onSuccess: (url: string) => Promise<void>,
@@ -130,6 +169,18 @@ async function handleGithubUrlCommand(
     const message = err instanceof Error ? err.message : String(err);
     vscode.window.showErrorMessage(`Github-san failed: ${message}`);
   }
+}
+
+async function handleCopyPath(args: readonly unknown[]): Promise<void> {
+  const editorCtx = getActiveEditorContext();
+  const extracted = extractFilePaths(args, editorCtx);
+  const targetPath = extracted.paths[0];
+  if (!targetPath) {
+    vscode.window.showWarningMessage('Select a local file or folder first.');
+    return;
+  }
+  await vscode.env.clipboard.writeText(targetPath);
+  vscode.window.showInformationMessage(`Path copied: ${targetPath}`);
 }
 
 async function handleDiffWithDiffSan(args: readonly unknown[]): Promise<void> {
@@ -164,6 +215,96 @@ async function handleDiffWithDiffSan(args: readonly unknown[]): Promise<void> {
   );
   if (!result.started) {
     vscode.window.showErrorMessage(`diff_san failed: ${result.errorMessage ?? 'Unknown error'}`);
+  }
+}
+
+async function handleCommitAndPush(
+  args: readonly unknown[],
+  activeExtensionPushes: Set<string>,
+): Promise<void> {
+  const editorCtx = getActiveEditorContext();
+  const extracted = extractFilePaths(args, editorCtx);
+  let targetPath = extracted.paths[0];
+  if (!targetPath) {
+    const workspaceDirs = getLocalWorkspaceDirs();
+    if (workspaceDirs.length === 1) {
+      targetPath = workspaceDirs[0];
+    }
+  }
+  const loc = targetPath ? findGitLocation(targetPath) : null;
+  if (!loc) {
+    vscode.window.showWarningMessage('Select a file or folder inside a Git repository first.');
+    return;
+  }
+
+  const repoRoot = loc.repoRoot;
+  await saveDirtyDocumentsInDirectory(repoRoot);
+
+  let state;
+  try {
+    state = await inspectRepoCommitState(repoRoot);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    vscode.window.showErrorMessage(`Commit & Push failed: ${message}`);
+    return;
+  }
+
+  if (!state.hasChanges && state.aheadCount === 0 && !state.needsInitialPush) {
+    vscode.window.showInformationMessage(`Nothing to commit or push in ${path.basename(repoRoot)}.`);
+    return;
+  }
+
+  let commitMessage: string | undefined;
+  if (state.hasChanges) {
+    const repoName = path.basename(repoRoot);
+    commitMessage = await vscode.window.showInputBox({
+      title: `Commit & Push (${repoName})`,
+      prompt: state.hasStaged
+        ? `Commit staged changes in ${repoName} and push`
+        : `Stage all changes in ${repoName}, commit, and push`,
+      placeHolder: 'Commit message',
+      validateInput: (value) => (value.trim() ? null : 'Commit message cannot be empty'),
+    });
+    if (commitMessage === undefined) {
+      return;
+    }
+  }
+
+  activeExtensionPushes.add(repoRoot);
+  try {
+    const result = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Commit & Push (${path.basename(repoRoot)})`,
+        cancellable: true,
+      },
+      async (progress, token) =>
+        commitAndPushRepo(repoRoot, commitMessage, {
+          isCancelled: () => token.isCancellationRequested,
+          onProgress: (message) => progress.report({ message }),
+        }),
+    );
+
+    void vscode.commands.executeCommand('git.refresh');
+
+    if (result.nothingToDo) {
+      vscode.window.showInformationMessage(`Nothing to commit or push in ${path.basename(repoRoot)}.`);
+      return;
+    }
+
+    const actionVerb = result.committed ? 'Committed and pushed' : 'Pushed';
+    const subSuffix =
+      result.pushedSubmodules.length > 0
+        ? ` (including submodules: ${result.pushedSubmodules.join(', ')})`
+        : '';
+    vscode.window.showInformationMessage(`${actionVerb} ${path.basename(repoRoot)}${subSuffix}.`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (!message.toLowerCase().includes('cancelled')) {
+      vscode.window.showErrorMessage(`Commit & Push failed: ${message}`);
+    }
+  } finally {
+    setTimeout(() => activeExtensionPushes.delete(repoRoot), 5000);
   }
 }
 
@@ -461,6 +602,19 @@ function getLocalWorkspaceDirs(): string[] {
   return (vscode.workspace.workspaceFolders ?? [])
     .filter((folder) => folder.uri.scheme === 'file')
     .map((folder) => folder.uri.fsPath);
+}
+
+async function saveDirtyDocumentsInDirectory(dirPath: string): Promise<void> {
+  const resolvedDir = path.resolve(dirPath);
+  for (const doc of vscode.workspace.textDocuments) {
+    if (!doc.isDirty || doc.uri.scheme !== 'file') {
+      continue;
+    }
+    const docPath = path.resolve(doc.uri.fsPath);
+    if (docPath === resolvedDir || docPath.startsWith(resolvedDir + path.sep)) {
+      await doc.save();
+    }
+  }
 }
 
 async function saveAllDirtyLocalDocuments(): Promise<void> {
