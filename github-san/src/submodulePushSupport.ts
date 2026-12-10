@@ -9,6 +9,9 @@ import {
 
 const GIT_QUERY_TIMEOUT_MS = 15_000;
 const GIT_PUSH_TIMEOUT_MS = 180_000;
+const GIT_FETCH_TIMEOUT_MS = 60_000;
+const GIT_PULL_TIMEOUT_MS = 120_000;
+const GIT_COMMIT_TIMEOUT_MS = 30_000;
 const HOOK_BEGIN_MARKER = '# >>> github-san submodule auto-push >>>';
 const HOOK_END_MARKER = '# <<< github-san submodule auto-push <<<';
 
@@ -39,6 +42,472 @@ export interface PushSubmodulesOptions {
   readonly isCancelled?: () => boolean;
   readonly onProgress?: (message: string) => void;
   readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface IntegrateRemoteOptions {
+  readonly remoteName?: string | null;
+  readonly branchName?: string | null;
+  readonly onProgress?: (message: string) => void;
+  readonly isCancelled?: () => boolean;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface IntegrateRemoteResult {
+  /** True when local commits were replayed onto the fetched remote tip. */
+  readonly integrated: boolean;
+  readonly remoteName: string | null;
+}
+
+/**
+ * Fetches the remote and rebases local commits onto it when it has moved
+ * ahead. Safe to call before any push: a no-op without a remote/branch or
+ * when already up to date, refuses dirty trees instead of touching them, and
+ * records moved submodule pointers in their own commit first so the rebase
+ * has a clean tree to work with.
+ */
+export async function fetchAndIntegrateRemote(
+  repoRoot: string,
+  options: IntegrateRemoteOptions = {},
+): Promise<IntegrateRemoteResult> {
+  const label = path.basename(repoRoot);
+  let branch = options.branchName ?? null;
+  if (!branch) {
+    const branchRes = await runGitQuery(repoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'], options.env);
+    if (branchRes.exitCode !== 0 || !branchRes.stdout.trim()) {
+      return { integrated: false, remoteName: null };
+    }
+    branch = branchRes.stdout.trim();
+  }
+
+  let remote = options.remoteName ?? null;
+  let upstreamRef: string | null = null;
+  const upstreamRes = await runGitQuery(
+    repoRoot,
+    ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'],
+    options.env,
+  );
+  if (upstreamRes.exitCode === 0 && upstreamRes.stdout.trim()) {
+    upstreamRef = upstreamRes.stdout.trim();
+    if (!remote) {
+      const slashIdx = upstreamRef.indexOf('/');
+      remote = slashIdx > 0 ? upstreamRef.slice(0, slashIdx) : null;
+    }
+  }
+  if (!remote) {
+    remote = await resolvePreferredRemote(repoRoot, options.env);
+  }
+  if (!remote) {
+    return { integrated: false, remoteName: null };
+  }
+  if (!upstreamRef) {
+    // No tracking ref yet (e.g. fresh `push -u`): integrate against the
+    // remote branch only when it already exists.
+    const refCheck = await runGitQuery(
+      repoRoot,
+      ['show-ref', '--verify', '--quiet', `refs/remotes/${remote}/${branch}`],
+      options.env,
+    );
+    if (refCheck.exitCode !== 0) {
+      return { integrated: false, remoteName: remote };
+    }
+    upstreamRef = `${remote}/${branch}`;
+  }
+  if (options.isCancelled?.()) {
+    throw new Error('Fetch cancelled.');
+  }
+  options.onProgress?.(`Fetching ${label}...`);
+  const fetchResult = await runGitWithOptions(repoRoot, ['fetch', remote], {
+    timeoutMs: GIT_FETCH_TIMEOUT_MS,
+    env: options.env,
+  });
+  if (fetchResult.exitCode !== 0) {
+    throw new Error(extractError(fetchResult, `git fetch ${remote} failed`));
+  }
+  const behindRes = await runGitQuery(repoRoot, ['rev-list', '--count', `HEAD..${upstreamRef}`], options.env);
+  const behind = behindRes.exitCode === 0 ? Number.parseInt(behindRes.stdout.trim(), 10) : 0;
+  if (!Number.isFinite(behind) || behind <= 0) {
+    return { integrated: false, remoteName: remote };
+  }
+  // Record moved submodule pointers first so the tree only holds real changes.
+  await recordSubmodulePointers(repoRoot, options);
+  if (options.isCancelled?.()) {
+    throw new Error('Pull cancelled.');
+  }
+  const statusRes = await runGitQuery(repoRoot, ['status', '--porcelain=v1', '-z'], options.env);
+  if (statusRes.exitCode !== 0) {
+    throw new Error(extractError(statusRes, 'git status failed'));
+  }
+  if (hasTrackedWorkingTreeChanges(statusRes.stdout)) {
+    throw new Error(
+      `${label}: the remote has ${behind} new commit(s), but the working tree has uncommitted changes — ` +
+        `commit or stash them, or run Sync/Pull to integrate the remote changes.`,
+    );
+  }
+  options.onProgress?.(`Rebasing ${label} onto ${remote} (${behind} commit(s) behind)...`);
+  const rebaseEnv: NodeJS.ProcessEnv = { ...options.env, GIT_EDITOR: 'true' };
+  const rebaseRes = await runGitWithOptions(repoRoot, ['rebase', upstreamRef], {
+    timeoutMs: GIT_PULL_TIMEOUT_MS,
+    env: rebaseEnv,
+  });
+  if (rebaseRes.exitCode === 0) {
+    return { integrated: true, remoteName: remote };
+  }
+  const originalDetail = extractError(rebaseRes, 'git rebase failed');
+  if (!(await isRebaseInProgress(repoRoot, options.env))) {
+    await runGitQuery(repoRoot, ['rebase', '--abort'], options.env);
+    const detail = originalDetail;
+    throw new Error(
+      `${label}: could not rebase onto ${remote} (${detail}) — resolve the conflicts via Sync/Pull, then push again. ` +
+        `The interrupted rebase was aborted; no work was lost.`,
+    );
+  }
+  // Auto-resolve conflicts that touch ONLY submodule gitlinks when the
+  // worktree submodule already contains the remote side (the normal case
+  // after bottom-up submodule pushes: worktree holds the merged tip).
+  const subPaths = await getSubmodulePathSet(repoRoot, options.env);
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (options.isCancelled?.()) {
+      await runGitQuery(repoRoot, ['rebase', '--abort'], options.env);
+      throw new Error('Pull cancelled.');
+    }
+    const unmerged = await getUnmergedPaths(repoRoot, options.env);
+    if (unmerged.length === 0) {
+      const cont = await runGitWithOptions(repoRoot, ['rebase', '--continue'], {
+        timeoutMs: GIT_PULL_TIMEOUT_MS,
+        env: rebaseEnv,
+      });
+      if (cont.exitCode === 0) {
+        if (!(await isRebaseInProgress(repoRoot, options.env))) {
+          return { integrated: true, remoteName: remote };
+        }
+        continue;
+      }
+      const skip = await runGitWithOptions(repoRoot, ['rebase', '--skip'], {
+        timeoutMs: GIT_PULL_TIMEOUT_MS,
+        env: rebaseEnv,
+      });
+      if (skip.exitCode === 0) {
+        if (!(await isRebaseInProgress(repoRoot, options.env))) {
+          return { integrated: true, remoteName: remote };
+        }
+        continue;
+      }
+      await runGitQuery(repoRoot, ['rebase', '--abort'], options.env);
+      const detail = extractError(cont, originalDetail);
+      throw new Error(
+        `${label}: could not rebase onto ${remote} (${detail}) — resolve the conflicts via Sync/Pull, then push again. ` +
+          `The interrupted rebase was aborted; no work was lost.`,
+      );
+    }
+    const nonSub = unmerged.filter((p) => !subPaths.has(p));
+    if (nonSub.length > 0) {
+      await runGitQuery(repoRoot, ['rebase', '--abort'], options.env);
+      throw new Error(
+        `${label}: could not rebase onto ${remote} (${originalDetail}) — conflicting file(s) ${nonSub.join(', ')} ` +
+          `need manual resolution via Sync/Pull, then push again. The interrupted rebase was aborted; no work was lost.`,
+      );
+    }
+    for (const rel of unmerged) {
+      const safety = await isWorktreeSubmoduleResolutionSafe(repoRoot, rel, options.env);
+      if (!safety.ok) {
+        await runGitQuery(repoRoot, ['rebase', '--abort'], options.env);
+        throw new Error(
+          `${label}: could not rebase onto ${remote} (${originalDetail}) — submodule '${rel}' ${safety.reason}, ` +
+            `resolve the conflicts via Sync/Pull, then push again. The interrupted rebase was aborted; no work was lost.`,
+        );
+      }
+      const addRes = await runGitWithOptions(repoRoot, ['add', '--', rel], {
+        timeoutMs: GIT_QUERY_TIMEOUT_MS,
+        env: options.env,
+      });
+      if (addRes.exitCode !== 0) {
+        await runGitQuery(repoRoot, ['rebase', '--abort'], options.env);
+        throw new Error(extractError(addRes, 'git add of submodule pointers failed'));
+      }
+    }
+    options.onProgress?.(`Resolved submodule pointer(s) in ${label}, continuing rebase...`);
+    const contRes = await runGitWithOptions(repoRoot, ['rebase', '--continue'], {
+      timeoutMs: GIT_PULL_TIMEOUT_MS,
+      env: rebaseEnv,
+    });
+    if (contRes.exitCode === 0) {
+      if (!(await isRebaseInProgress(repoRoot, options.env))) {
+        return { integrated: true, remoteName: remote };
+      }
+    }
+    // Otherwise loop again: either more commits need the same treatment or
+    // an emptied pointer commit needs a skip on the next pass.
+  }
+  await runGitQuery(repoRoot, ['rebase', '--abort'], options.env);
+  throw new Error(
+    `${label}: could not rebase onto ${remote} (${originalDetail}) — resolve the conflicts via Sync/Pull, then push again. ` +
+      `The interrupted rebase was aborted; no work was lost.`,
+  );
+}
+
+/**
+ * Stages submodule gitlinks that moved (e.g. after a nested push rebased
+ * them) and records them in an automatic "Update submodule" commit, so the
+ * working tree only holds real user changes before a rebase. Returns the
+ * recorded submodule paths, or an empty list when there was nothing to do.
+ */
+export async function recordSubmodulePointers(
+  repoRoot: string,
+  options: IntegrateRemoteOptions = {},
+): Promise<string[]> {
+  const modulesRes = await runGitQuery(
+    repoRoot,
+    ['config', '--file', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'],
+    options.env,
+  );
+  if (modulesRes.exitCode !== 0 || !modulesRes.stdout.trim()) {
+    return [];
+  }
+  const subPaths = new Set<string>();
+  for (const line of modulesRes.stdout.split(/\r?\n/)) {
+    const spaceIdx = line.indexOf(' ');
+    if (spaceIdx > 0) {
+      subPaths.add(line.slice(spaceIdx + 1).trim());
+    }
+  }
+  if (subPaths.size === 0) {
+    return [];
+  }
+  const statusRes = await runGitQuery(repoRoot, ['status', '--porcelain=v1', '-z', '--', '.'], options.env);
+  if (statusRes.exitCode !== 0) {
+    return [];
+  }
+  const dirtyGitlinks: string[] = [];
+  const parts = statusRes.stdout.split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry || entry.length < 4 || entry[2] !== ' ') {
+      continue;
+    }
+    const relPath = entry.slice(3);
+    if (subPaths.has(relPath)) {
+      dirtyGitlinks.push(relPath);
+    }
+    const x = entry[0];
+    const y = entry[1];
+    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+      i++;
+    }
+  }
+  if (dirtyGitlinks.length === 0) {
+    return [];
+  }
+  options.onProgress?.(`Recording updated submodule pointer(s) in ${path.basename(repoRoot)}...`);
+  const addRes = await runGitWithOptions(repoRoot, ['add', '--', ...dirtyGitlinks], {
+    timeoutMs: GIT_QUERY_TIMEOUT_MS,
+    env: options.env,
+  });
+  if (addRes.exitCode !== 0) {
+    throw new Error(extractError(addRes, 'git add of submodule pointers failed'));
+  }
+  const names = dirtyGitlinks.map((relPath) => relPath.split('/').pop() ?? relPath).join(', ');
+  const commitRes = await runGitWithOptions(repoRoot, ['commit', '-m', `Update submodule(s): ${names}`], {
+    timeoutMs: GIT_COMMIT_TIMEOUT_MS,
+    env: options.env,
+  });
+  if (commitRes.exitCode !== 0) {
+    throw new Error(extractError(commitRes, 'git commit of submodule pointers failed'));
+  }
+  return dirtyGitlinks;
+}
+
+/**
+ * True when `git status --porcelain=v1 -z` output contains staged or unstaged
+ * TRACKED changes. Untracked files are ignored: they never block a rebase
+ * unless they collide, in which case the rebase itself refuses safely.
+ */
+export function hasTrackedWorkingTreeChanges(porcelainZ: string): boolean {
+  const parts = (porcelainZ || '').split('\0');
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry || entry.length < 3) {
+      continue;
+    }
+    const x = entry[0];
+    const y = entry[1];
+    const isRename = x === 'R' || x === 'C' || y === 'R' || y === 'C';
+    if (x === '?' && y === '?') {
+      // Untracked files never block a rebase on their own.
+      continue;
+    }
+    if (x !== ' ' || y !== ' ') {
+      return true;
+    }
+    if (isRename) {
+      // Rename/copy records occupy two NUL-separated tokens.
+      i++;
+    }
+  }
+  return false;
+}
+
+/** Paths declared in `.gitmodules` (e.g. `sub`, `outer/inner`). */
+async function getSubmodulePathSet(
+  repoRoot: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<Set<string>> {
+  const paths = new Set<string>();
+  const res = await runGitQuery(
+    repoRoot,
+    ['config', '--file', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'],
+    env,
+  );
+  if (res.exitCode !== 0 || !res.stdout.trim()) {
+    return paths;
+  }
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const spaceIdx = line.indexOf(' ');
+    if (spaceIdx > 0) {
+      paths.add(line.slice(spaceIdx + 1).trim());
+    }
+  }
+  return paths;
+}
+
+/** Paths with unresolved merge conflicts (stages 1-3 present). */
+async function getUnmergedPaths(
+  repoRoot: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<string[]> {
+  const res = await runGitQuery(repoRoot, ['ls-files', '--unmerged', '-z'], env);
+  if (res.exitCode !== 0) {
+    return [];
+  }
+  const out = new Set<string>();
+  for (const entry of (res.stdout || '').split('\0')) {
+    if (!entry) {
+      continue;
+    }
+    const tabIdx = entry.indexOf('\t');
+    if (tabIdx >= 0) {
+      const rel = entry.slice(tabIdx + 1).trim();
+      if (rel) {
+        out.add(rel);
+      }
+    }
+  }
+  return [...out];
+}
+
+/** The blob SHA recorded at a given merge stage (1=base, 2=ours, 3=theirs). */
+async function getStageSha(
+  repoRoot: string,
+  relPath: string,
+  stage: 1 | 2 | 3,
+  env?: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  const res = await runGitQuery(repoRoot, ['ls-files', '-s', '-z', '--', relPath], env);
+  if (res.exitCode !== 0) {
+    return null;
+  }
+  for (const entry of (res.stdout || '').split('\0')) {
+    if (!entry) {
+      continue;
+    }
+    const tabIdx = entry.indexOf('\t');
+    if (tabIdx < 0) {
+      continue;
+    }
+    const meta = entry.slice(0, tabIdx).trim().split(/\s+/);
+    if (meta.length >= 3 && meta[2] === String(stage)) {
+      return meta[1];
+    }
+  }
+  return null;
+}
+
+async function isRebaseInProgress(
+  repoRoot: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const headCheck = await runGitQuery(
+    repoRoot,
+    ['rev-parse', '--verify', '--quiet', 'REBASE_HEAD'],
+    env,
+  );
+  if (headCheck.exitCode === 0) {
+    return true;
+  }
+  const gitDirRes = await runGitQuery(repoRoot, ['rev-parse', '--git-dir'], env);
+  if (gitDirRes.exitCode !== 0 || !gitDirRes.stdout.trim()) {
+    return false;
+  }
+  const raw = gitDirRes.stdout.trim();
+  const gitDir = path.isAbsolute(raw) ? raw : path.resolve(repoRoot, raw);
+  try {
+    return (
+      fs.existsSync(path.join(gitDir, 'rebase-merge')) ||
+      fs.existsSync(path.join(gitDir, 'rebase-apply'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether recording the worktree submodule HEAD as the conflict resolution is
+ * safe: the worktree is clean, differs from the remote side, already contains
+ * the remote submodule commit, and holds no unpushed submodule commits that a
+ * superproject push would then point at.
+ */
+async function isWorktreeSubmoduleResolutionSafe(
+  repoRoot: string,
+  relPath: string,
+  env?: NodeJS.ProcessEnv,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const absSub = path.join(repoRoot, relPath);
+  try {
+    if (!fs.statSync(absSub).isDirectory()) {
+      return { ok: false, reason: 'has no worktree directory' };
+    }
+  } catch {
+    return { ok: false, reason: 'has no worktree directory' };
+  }
+  const headRes = await runGitQuery(absSub, ['rev-parse', 'HEAD'], env);
+  if (headRes.exitCode !== 0 || !headRes.stdout.trim()) {
+    return { ok: false, reason: 'has no HEAD commit' };
+  }
+  const workHead = headRes.stdout.trim();
+  const statusRes = await runGitQuery(absSub, ['status', '--porcelain=v1', '-z'], env);
+  if (statusRes.exitCode !== 0) {
+    return { ok: false, reason: 'could not check for uncommitted changes' };
+  }
+  if (hasTrackedWorkingTreeChanges(statusRes.stdout)) {
+    return { ok: false, reason: 'has uncommitted changes' };
+  }
+  const stage2 = await getStageSha(repoRoot, relPath, 2, env);
+  if (!stage2) {
+    return { ok: false, reason: 'has no remote (stage 2) entry' };
+  }
+  if (stage2.toLowerCase() === workHead.toLowerCase()) {
+    return { ok: false, reason: 'already matches the remote pointer' };
+  }
+  const ancestorRes = await runGitQuery(absSub, ['merge-base', '--is-ancestor', stage2, workHead], env);
+  if (ancestorRes.exitCode !== 0) {
+    return { ok: false, reason: 'does not contain the remote submodule commit' };
+  }
+  const upstreamRes = await runGitQuery(
+    absSub,
+    ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'],
+    env,
+  );
+  if (upstreamRes.exitCode === 0 && upstreamRes.stdout.trim()) {
+    const aheadRes = await runGitQuery(
+      absSub,
+      ['rev-list', '--count', `${upstreamRes.stdout.trim()}..HEAD`],
+      env,
+    );
+    const ahead = aheadRes.exitCode === 0 ? Number.parseInt(aheadRes.stdout.trim(), 10) : NaN;
+    if (!Number.isFinite(ahead) || ahead > 0) {
+      return { ok: false, reason: 'has unpushed submodule commits' };
+    }
+  }
+  return { ok: true };
 }
 
 type UpstreamState =
@@ -191,6 +660,20 @@ export async function pushPendingSubmodules(
       continue;
     }
 
+    try {
+      await fetchAndIntegrateRemote(submodule.root, {
+        remoteName: plan.remoteName ?? null,
+        branchName: plan.branchName ?? null,
+        onProgress: options.onProgress,
+        isCancelled: options.isCancelled,
+        env: options.env,
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      failedSubmodules[submodule.relativePath] = detail;
+      break;
+    }
+
     options.onProgress?.(`Pushing submodule ${submodule.relativePath}...`);
     const pushRes = await executeSubmodulePush(submodule.root, plan, options.env);
     if (pushRes.exitCode === 0) {
@@ -225,6 +708,21 @@ export async function pushSubmodulesAndRepo(
   }
   if (options.isCancelled?.()) {
     throw new Error('Repository push cancelled.');
+  }
+  try {
+    await fetchAndIntegrateRemote(repoRoot, {
+      onProgress: options.onProgress,
+      isCancelled: options.isCancelled,
+      env: options.env,
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      pushedSubmodules: subResult.pushedSubmodules,
+      skippedDetachedSubmodules: subResult.skippedDetachedSubmodules,
+      failedSubmodules: { ...subResult.failedSubmodules, '.': detail },
+      skippedBecauseConfigured: subResult.skippedBecauseConfigured,
+    };
   }
   options.onProgress?.(`Pushing repository ${path.basename(repoRoot)}...`);
   const parentPush = await runGitPush(repoRoot, ['push'], options.env);

@@ -7,11 +7,14 @@ import { runGitWithOptions } from '../gitHubUrlResolver';
 import {
   discoverSubmodulesBottomUp,
   enableGlobalRecurseSubmodules,
+  fetchAndIntegrateRemote,
   getEffectivePushRecurseSubmodules,
   hasFailures,
+  hasTrackedWorkingTreeChanges,
   installPrePushHook,
   pushPendingSubmodules,
   pushSubmodulesAndRepo,
+  recordSubmodulePointers,
   resolveTargetRepoRoot,
 } from '../submodulePushSupport';
 
@@ -256,5 +259,261 @@ test('resolveTargetRepoRoot prefers workspace superproject when file is inside c
     );
   } finally {
     fs.rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+async function makeIsolatedGitEnv(root: string): Promise<NodeJS.ProcessEnv> {
+  const globalCfg = path.join(root, 'gitconfig-global');
+  fs.writeFileSync(globalCfg, '', 'utf8');
+  return {
+    GIT_CONFIG_GLOBAL: globalCfg,
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_AUTHOR_NAME: 'Test User',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test User',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+}
+
+async function initPushablePair(
+  root: string,
+  env: NodeJS.ProcessEnv,
+  fileName: string,
+): Promise<{ bare: string; work: string }> {
+  const bare = path.join(root, 'remote.git');
+  fs.mkdirSync(bare, { recursive: true });
+  await gitSuccess(bare, env, 'init', '--bare', '-b', 'main');
+  const work = path.join(root, 'work');
+  await gitSuccess(root, env, 'clone', bare, work);
+  await gitSuccess(work, env, 'checkout', '-B', 'main');
+  fs.writeFileSync(path.join(work, fileName), 'base\n', 'utf8');
+  await gitSuccess(work, env, 'add', fileName);
+  await gitSuccess(work, env, 'commit', '-m', 'base commit');
+  await gitSuccess(work, env, 'push', '-u', 'origin', 'main');
+  return { bare, work };
+}
+
+async function pushRemoteChange(
+  root: string,
+  env: NodeJS.ProcessEnv,
+  bare: string,
+  fileName: string,
+  content: string,
+  message: string,
+): Promise<void> {
+  const other = path.join(root, 'other');
+  if (fs.existsSync(other)) {
+    fs.rmSync(other, { recursive: true, force: true });
+  }
+  await gitSuccess(root, env, 'clone', bare, other);
+  await gitSuccess(other, env, 'checkout', '-B', 'main');
+  fs.writeFileSync(path.join(other, fileName), content, 'utf8');
+  await gitSuccess(other, env, 'commit', '-am', message);
+  await gitSuccess(other, env, 'push', 'origin', 'main');
+}
+
+test('fetchAndIntegrateRemote rebases a clean diverged branch so push succeeds', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-integrate-'));
+  try {
+    const env = await makeIsolatedGitEnv(root);
+    const { bare, work } = await initPushablePair(root, env, 'note.md');
+
+    // Remote side adds a separate file so the rebase applies cleanly.
+    const other = path.join(root, 'other');
+    await gitSuccess(root, env, 'clone', bare, other);
+    await gitSuccess(other, env, 'checkout', '-B', 'main');
+    fs.writeFileSync(path.join(other, 'remote.md'), 'remote side\n', 'utf8');
+    await gitSuccess(other, env, 'add', 'remote.md');
+    await gitSuccess(other, env, 'commit', '-m', 'remote change');
+    await gitSuccess(other, env, 'push', 'origin', 'main');
+
+    fs.writeFileSync(path.join(work, 'note.md'), 'local side\n', 'utf8');
+    await gitSuccess(work, env, 'commit', '-am', 'local change');
+
+    const result = await fetchAndIntegrateRemote(work, { env });
+    assert.deepEqual(result, { integrated: true, remoteName: 'origin' });
+
+    const log = await gitSuccess(work, env, 'log', '--format=%s');
+    assert.deepEqual(log.split('\n'), ['local change', 'remote change', 'base commit']);
+
+    const pushCheck = await runGitWithOptions(work, ['push', '--dry-run'], { timeoutMs: 15_000, env });
+    assert.equal(pushCheck.exitCode, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fetchAndIntegrateRemote aborts conflicts cleanly without losing work', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-integrate-conflict-'));
+  try {
+    const env = await makeIsolatedGitEnv(root);
+    const { bare, work } = await initPushablePair(root, env, 'note.md');
+    await pushRemoteChange(root, env, bare, 'note.md', 'remote version\n', 'remote change');
+
+    fs.writeFileSync(path.join(work, 'note.md'), 'local version\n', 'utf8');
+    await gitSuccess(work, env, 'commit', '-am', 'local change');
+
+    await assert.rejects(() => fetchAndIntegrateRemote(work, { env }), /Sync\/Pull/);
+
+    assert.equal(await gitSuccess(work, env, 'log', '--format=%s', '-n', '1'), 'local change');
+    assert.equal(fs.readFileSync(path.join(work, 'note.md'), 'utf8'), 'local version\n');
+    assert.equal(fs.existsSync(path.join(work, '.git', 'rebase-merge')), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fetchAndIntegrateRemote refuses dirty trees instead of rebasing them', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-integrate-dirty-'));
+  try {
+    const env = await makeIsolatedGitEnv(root);
+    const { bare, work } = await initPushablePair(root, env, 'note.md');
+    await pushRemoteChange(root, env, bare, 'note.md', 'remote side\n', 'remote change');
+
+    fs.writeFileSync(path.join(work, 'note.md'), 'uncommitted edit\n', 'utf8');
+
+    await assert.rejects(() => fetchAndIntegrateRemote(work, { env }), /uncommitted/);
+    assert.equal(fs.existsSync(path.join(work, '.git', 'rebase-merge')), false);
+    assert.equal(fs.readFileSync(path.join(work, 'note.md'), 'utf8'), 'uncommitted edit\n');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('fetchAndIntegrateRemote is a no-op when up to date or remote-less', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-integrate-noop-'));
+  try {
+    const env = await makeIsolatedGitEnv(root);
+    const { work } = await initPushablePair(root, env, 'note.md');
+    assert.deepEqual(await fetchAndIntegrateRemote(work, { env }), {
+      integrated: false,
+      remoteName: 'origin',
+    });
+
+    const localOnly = path.join(root, 'local-only');
+    fs.mkdirSync(localOnly, { recursive: true });
+    await gitSuccess(localOnly, env, 'init', '-b', 'main');
+    fs.writeFileSync(path.join(localOnly, 'a.md'), 'a\n', 'utf8');
+    await gitSuccess(localOnly, env, 'add', 'a.md');
+    await gitSuccess(localOnly, env, 'commit', '-m', 'solo');
+    const noRemote = await fetchAndIntegrateRemote(localOnly, { env });
+    assert.equal(noRemote.integrated, false);
+    assert.equal(noRemote.remoteName, null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('hasTrackedWorkingTreeChanges ignores untracked files and renames cleanly', () => {
+  assert.equal(hasTrackedWorkingTreeChanges(''), false);
+  assert.equal(hasTrackedWorkingTreeChanges('?? new.md\0'), false);
+  assert.equal(hasTrackedWorkingTreeChanges('M  staged.md\0'), true);
+  assert.equal(hasTrackedWorkingTreeChanges(' M unstaged.md\0'), true);
+  assert.equal(hasTrackedWorkingTreeChanges('R  new.md\0old.md\0'), true);
+});
+
+test('recordSubmodulePointers commits moved gitlinks and ignores clean trees', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-record-sub-'));
+  try {
+    const env = await makeIsolatedGitEnv(root);
+    const subBare = path.join(root, 'sub.git');
+    const superBare = path.join(root, 'super.git');
+    await initBareRepo(subBare, env);
+    await initBareRepo(superBare, env);
+    await seedBareRepo(subBare, path.join(root, 'seed-sub'), 's.md', 's v1\n', env);
+    const superWork = path.join(root, 'super-work');
+    await gitSuccess(root, env, 'clone', superBare, superWork);
+    await gitSuccess(superWork, env, 'checkout', '-B', 'main');
+    fs.writeFileSync(path.join(superWork, 'top.md'), 'top\n', 'utf8');
+    await gitSuccess(superWork, env, 'add', 'top.md');
+    await gitSuccess(superWork, env, '-c', 'protocol.file.allow=always', 'submodule', 'add', subBare, 'sub');
+    await gitSuccess(superWork, env, 'commit', '-m', 'add submodule');
+    await gitSuccess(superWork, env, 'push', '-u', 'origin', 'main');
+
+    const recordedClean = await recordSubmodulePointers(superWork, { env });
+    assert.deepEqual(recordedClean, []);
+
+    const subWork = path.join(superWork, 'sub');
+    await gitSuccess(subWork, env, 'checkout', '-B', 'main', '--track', 'origin/main');
+    fs.writeFileSync(path.join(subWork, 's.md'), 's v2\n', 'utf8');
+    await gitSuccess(subWork, env, 'commit', '-am', 'sub v2');
+
+    const recorded = await recordSubmodulePointers(superWork, { env });
+    assert.deepEqual(recorded, ['sub']);
+    const lastMsg = await gitSuccess(superWork, env, 'log', '--format=%s', '-n', '1');
+    assert.match(lastMsg, /Update submodule\(s\): sub/);
+    const statusAfter = await gitSuccess(superWork, env, 'status', '--porcelain=v1', '-z');
+    assert.equal(statusAfter, '');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('pushSubmodulesAndRepo integrates diverged super and submodule before pushing', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-e2e-diverged-'));
+  try {
+    const env = await makeIsolatedGitEnv(root);
+    const subBare = path.join(root, 'sub.git');
+    const superBare = path.join(root, 'super.git');
+    await initBareRepo(subBare, env);
+    await initBareRepo(superBare, env);
+    await seedBareRepo(subBare, path.join(root, 'seed-sub'), 's.md', 's one\ns two\ns three\n', env);
+
+    const work = path.join(root, 'work');
+    await gitSuccess(root, env, 'clone', superBare, work);
+    await gitSuccess(work, env, 'checkout', '-B', 'main');
+    fs.writeFileSync(path.join(work, 'top.md'), 'top one\ntop two\ntop three\n', 'utf8');
+    await gitSuccess(work, env, 'add', 'top.md');
+    await gitSuccess(work, env, '-c', 'protocol.file.allow=always', 'submodule', 'add', subBare, 'sub');
+    await gitSuccess(work, env, 'commit', '-m', 'init with submodule');
+    await gitSuccess(work, env, 'push', '-u', 'origin', 'main');
+
+    // Remote moves ahead on both levels while the worktree gains local commits.
+    const other = path.join(root, 'other');
+    await gitSuccess(root, env, 'clone', superBare, other);
+    await gitSuccess(other, env, 'checkout', '-B', 'main');
+    await gitSuccess(other, env, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init');
+    await gitSuccess(path.join(other, 'sub'), env, 'checkout', '-B', 'main');
+    fs.writeFileSync(path.join(other, 'sub', 's.md'), 's REMOTE\ns two\ns three\n', 'utf8');
+    await gitSuccess(path.join(other, 'sub'), env, 'commit', '-am', 'remote sub change');
+    await gitSuccess(path.join(other, 'sub'), env, 'push', 'origin', 'main');
+    fs.writeFileSync(path.join(other, 'top.md'), 'top REMOTE\ntop two\ntop three\n', 'utf8');
+    await gitSuccess(other, env, 'commit', '-am', 'remote super change');
+    await gitSuccess(other, env, 'push', 'origin', 'main');
+
+    const subWork = path.join(work, 'sub');
+    await gitSuccess(subWork, env, 'checkout', '-B', 'main', '--track', 'origin/main');
+    fs.writeFileSync(path.join(subWork, 's.md'), 's one\ns two\ns LOCAL\n', 'utf8');
+    await gitSuccess(subWork, env, 'commit', '-am', 'local sub change');
+    fs.writeFileSync(path.join(work, 'top.md'), 'top one\ntop two\ntop LOCAL\n', 'utf8');
+    await gitSuccess(work, env, 'add', 'top.md', 'sub');
+    await gitSuccess(work, env, 'commit', '-m', 'local super change');
+
+    const result = await pushSubmodulesAndRepo(work, { env });
+    assert.equal(hasFailures(result), false, JSON.stringify(result.failedSubmodules));
+
+    assert.equal(
+      await gitSuccess(subWork, env, 'rev-parse', 'HEAD'),
+      await gitSuccess(subBare, env, 'rev-parse', 'main'),
+    );
+    assert.equal(
+      await gitSuccess(work, env, 'rev-parse', 'HEAD'),
+      await gitSuccess(superBare, env, 'rev-parse', 'main'),
+    );
+    const log = await gitSuccess(work, env, 'log', '--format=%s');
+    assert.match(log, /local super change/);
+    assert.match(log, /remote super change/);
+    const superGitlink = (await gitSuccess(work, env, 'ls-tree', 'HEAD', '--', 'sub')).split(/\s+/)[2];
+    assert.equal(superGitlink, await gitSuccess(subWork, env, 'rev-parse', 'HEAD'));
+    assert.equal(
+      fs.readFileSync(path.join(work, 'top.md'), 'utf8'),
+      'top REMOTE\ntop two\ntop LOCAL\n',
+    );
+    assert.equal(
+      fs.readFileSync(path.join(subWork, 's.md'), 'utf8'),
+      's REMOTE\ns two\ns LOCAL\n',
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

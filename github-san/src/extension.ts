@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import {
@@ -13,7 +14,35 @@ import {
   planSelection,
   resolveExecutable,
 } from './diffSanSupport';
-import { findGitLocation, LineRange, resolveGithubUrl } from './gitHubUrlResolver';
+import { FileHistoryController, HistoryNode } from './fileHistoryView';
+import {
+  addFileContext,
+  createSession,
+  OpencodeServerManager,
+  pickServerRoot,
+  resolveOpencodeBinary,
+  sessionTitleFor,
+  sessionWebUrl,
+} from './opencodeWebSupport';
+import { RepoScopeController, refreshBuiltInGitRepo } from './repoViews';
+import { LOCATOR_VIEW_ID, LocatorViewProvider } from './locatorView';
+import {
+  CommitFile,
+  CommitRef,
+  countDiffHunks,
+  getCommitPatch,
+  getFileContentAtCommit,
+  listCommitFiles,
+  materializeCommitFileDiff,
+  pickPreferredFile,
+} from './gitHistorySupport';
+import {
+  findGitLocation,
+  LineRange,
+  parseGithubBaseUrl,
+  resolveGithubUrl,
+  runGit,
+} from './gitHubUrlResolver';
 import { computeDetailsFoldingRanges, findAdjacentDetailsTag } from './markdownDetailsFolding';
 import {
   discoverSubmodulesBottomUp,
@@ -52,6 +81,26 @@ interface GitExtensionExportsLike {
   getAPI(version: number): GitApiLike;
 }
 
+let historyController: FileHistoryController | null = null;
+let repoScopeController: RepoScopeController | null = null;
+let opencodeServers: OpencodeServerManager | null = null;
+
+interface HistoryDiffEntry {
+  readonly repoRoot: string;
+  readonly hash: string;
+  readonly shortHash: string;
+  readonly subject: string;
+  readonly relPath: string;
+  readonly files: CommitFile[];
+}
+
+/** Temp modified-side file -> commit context, for cross-file hunk navigation. */
+const historyDiffRegistry = new Map<string, HistoryDiffEntry>();
+
+let lastHunkNav: { key: string; action: 'next' | 'prev'; time: number } | null = null;
+const DOUBLE_PRESS_MS = 500;
+const MAX_LANDING_STEPS = 100;
+
 /**
  * Registers Github-san commands for opening/copying submodule GitHub URLs,
  * launching `diff_san`, and pushing/configuring Git submodules cleanly.
@@ -73,6 +122,235 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand('githubSan.copyPath', async (...args: unknown[]) => {
       await handleCopyPath(args);
+    }),
+    vscode.commands.registerCommand('githubSan.openInOpencode', async (...args: unknown[]) => {
+      await handleOpenInOpencode(args);
+    }),
+    vscode.commands.registerCommand('githubSan.showFileHistory', async (...args: unknown[]) => {
+      await handleShowFileHistory(args);
+    }),
+    vscode.commands.registerCommand('githubSan.showActiveFileHistory', async () => {
+      if (!historyController?.showActiveFile()) {
+        vscode.window.showWarningMessage('Open a file inside a Git repository first.');
+      }
+    }),
+    vscode.commands.registerCommand('githubSan.refreshFileHistory', () => {
+      historyController?.refresh();
+    }),
+    vscode.commands.registerCommand('githubSan.followFileHistory', async () => {
+      await historyController?.setFollow(true);
+    }),
+    vscode.commands.registerCommand('githubSan.pauseFileHistory', async () => {
+      await historyController?.setFollow(false);
+    }),
+    vscode.commands.registerCommand('githubSan.openHistoryDiff', async (node: HistoryNode) => {
+      if (node?.kind !== 'file') {
+        return;
+      }
+      await openCommitFileDiff(
+        node.repoRoot,
+        node.relPath,
+        node.parentRelPath,
+        node.displayBase,
+        { hash: node.hash, shortHash: node.shortHash, subject: node.subject },
+        true,
+      );
+      await historyController?.revealFile(node.repoRoot, node.hash, node.relPath);
+    }),
+    vscode.commands.registerCommand('githubSan.openCommitFirstFile', async (node: HistoryNode) => {
+      if (node?.kind !== 'commit') {
+        return;
+      }
+      await openCommitFirstFile(node.repoRoot, {
+        hash: node.hash,
+        shortHash: node.shortHash,
+        subject: node.subject,
+      });
+    }),
+    vscode.commands.registerCommand('githubSan.diffHistoryWithDiffSan', async (node?: HistoryNode) => {
+      if (node?.kind === 'file') {
+        await diffHistoryFileWithDiffSan(
+          node.repoRoot,
+          node.relPath,
+          node.parentRelPath,
+          node.displayBase,
+          { hash: node.hash, shortHash: node.shortHash, subject: node.subject },
+        );
+        return;
+      }
+      // Invoked from a history diff editor: open this tab's own pair in diff_san.
+      const found = activeHistoryDiffTab();
+      if (!found || !historyDiffRegistry.has(found.key)) {
+        vscode.window.showWarningMessage('Open a Git History file diff first.');
+        return;
+      }
+      const left = found.input.original;
+      const right = found.input.modified;
+      if (left.scheme !== 'file' || right.scheme !== 'file') {
+        vscode.window.showWarningMessage('Open a Git History file diff first.');
+        return;
+      }
+      await launchFilePairWithDiffSan(
+        left.fsPath,
+        right.fsPath,
+        `Diff ${path.basename(right.fsPath)} (diff_san)`,
+      );
+    }),
+    vscode.commands.registerCommand('githubSan.diffCommitWithDiffSan', async (node?: HistoryNode) => {
+      if (node?.kind !== 'commit') {
+        return;
+      }
+      let files: CommitFile[];
+      try {
+        files = await vscode.window.withProgress(
+          { location: vscode.ProgressLocation.Notification, title: `Files changed in ${node.shortHash}` },
+          () => listCommitFiles(node.repoRoot, node.hash),
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        vscode.window.showErrorMessage(`Could not list commit files: ${message}`);
+        return;
+      }
+      if (files.length === 0) {
+        vscode.window.showInformationMessage(`No files changed in ${node.shortHash}.`);
+        return;
+      }
+      let chosen = files[0];
+      if (files.length > 1) {
+        const picked = await vscode.window.showQuickPick(
+          files.map((f) => ({
+            label: f.path,
+            description: f.oldPath ? `${f.status} (was ${f.oldPath})` : f.status,
+            file: f,
+          })),
+          { placeHolder: `${node.shortHash} ${node.subject} — pick a file for diff_san` },
+        );
+        if (!picked) {
+          return;
+        }
+        chosen = picked.file;
+      }
+      await diffHistoryFileWithDiffSan(
+        node.repoRoot,
+        chosen.path,
+        chosen.oldPath ?? chosen.path,
+        path.basename(chosen.path),
+        { hash: node.hash, shortHash: node.shortHash, subject: node.subject },
+      );
+    }),
+    vscode.commands.registerCommand('githubSan.openHistoryFileAtRevision', async (node: HistoryNode) => {
+      if (node?.kind !== 'file') {
+        return;
+      }
+      await openFileAtRevision(node.repoRoot, node.hash, node.shortHash, node.relPath, node.displayBase);
+    }),
+    vscode.commands.registerCommand('githubSan.showCommitPatch', async (node: HistoryNode) => {
+      if (node?.kind !== 'commit') {
+        return;
+      }
+      await showCommitPatchDoc(node.repoRoot, node.hash, node.shortHash, node.subject);
+    }),
+    vscode.commands.registerCommand('githubSan.copyHistoryCommitHash', async (node: HistoryNode) => {
+      const hash = node?.kind === 'commit' || node?.kind === 'file' ? node.hash : null;
+      if (!hash) {
+        return;
+      }
+      await vscode.env.clipboard.writeText(hash);
+      vscode.window.showInformationMessage(`Commit copied: ${hash}`);
+    }),
+    vscode.commands.registerCommand('githubSan.copyHistoryCommitPatch', async (node: HistoryNode) => {
+      if (node?.kind !== 'commit') {
+        return;
+      }
+      await copyCommitPatch(node.repoRoot, node.hash, node.shortHash);
+    }),
+    vscode.commands.registerCommand('githubSan.openHistoryCommitOnGitHub', async (node: HistoryNode) => {
+      if (node?.kind !== 'commit') {
+        return;
+      }
+      await openCommitOnGitHub(node.repoRoot, node.hash);
+    }),
+    vscode.commands.registerCommand('githubSan.historyNextHunk', async () => {
+      await handleHistoryHunkNav('next');
+    }),
+    vscode.commands.registerCommand('githubSan.historyPrevHunk', async () => {
+      await handleHistoryHunkNav('prev');
+    }),
+    vscode.commands.registerCommand('githubSan.setRepoScope', async (node?: { fsPath?: string }) => {
+      if (!repoScopeController) {
+        return;
+      }
+      const fsPath = node?.fsPath ?? getActiveEditorContext()?.uri.fsPath;
+      if (!fsPath) {
+        vscode.window.showWarningMessage('Select a folder or repository in the Repositories view first.');
+        return;
+      }
+      let scope = path.resolve(fsPath);
+      try {
+        if (fs.statSync(scope).isFile()) {
+          scope = path.dirname(scope);
+        }
+      } catch {
+        // Use the path as given.
+      }
+      repoScopeController.setScope(scope);
+    }),
+    vscode.commands.registerCommand('githubSan.clearRepoScope', async () => {
+      repoScopeController?.clearScope();
+    }),
+    vscode.commands.registerCommand('githubSan.rescanRepos', async () => {
+      await repoScopeController?.rescan();
+    }),
+    vscode.commands.registerCommand('githubSan.expandAllRepos', async () => {
+      await repoScopeController?.expandAllRepos();
+    }),
+    vscode.commands.registerCommand('githubSan.collapseAllRepos', async () => {
+      repoScopeController?.collapseAllRepos();
+    }),
+    vscode.commands.registerCommand('githubSan.findRepo', async () => {
+      await repoScopeController?.findRepo();
+    }),
+    vscode.commands.registerCommand('githubSan.scopeCommit', async () => {
+      await repoScopeController?.commitScope(false);
+    }),
+    vscode.commands.registerCommand('githubSan.scopeCommitPush', async () => {
+      await repoScopeController?.commitScope(true);
+    }),
+    vscode.commands.registerCommand('githubSan.resetCommitMessage', async () => {
+      repoScopeController?.resetCommitMessage();
+    }),
+    vscode.commands.registerCommand('githubSan.syncRepo', async (node?: { repoRoot?: string }) => {
+      const root = node?.repoRoot ?? activeEditorRepoRoot();
+      if (!root || !repoScopeController) {
+        vscode.window.showWarningMessage('Select a repository first.');
+        return;
+      }
+      await repoScopeController.syncRepo(root);
+    }),
+    vscode.commands.registerCommand('githubSan.pullRepo', async (node?: { repoRoot?: string }) => {
+      const root = node?.repoRoot ?? activeEditorRepoRoot();
+      if (!root || !repoScopeController) {
+        vscode.window.showWarningMessage('Select a repository first.');
+        return;
+      }
+      await repoScopeController.pullRepo(root);
+    }),
+    vscode.commands.registerCommand(
+      'githubSan.openRepoChange',
+      async (node?: { repoRoot?: string; relPath?: string }) => {
+        if (!node?.repoRoot || !node?.relPath || !repoScopeController) {
+          return;
+        }
+        await repoScopeController.openChange(node.repoRoot, node.relPath);
+      },
+    ),
+    vscode.window.tabGroups.onDidChangeTabs((event) => {
+      for (const tab of event.closed) {
+        const input = tab.input;
+        if (input instanceof vscode.TabInputTextDiff && input.modified.scheme === 'file') {
+          historyDiffRegistry.delete(path.resolve(input.modified.fsPath));
+        }
+      }
     }),
     vscode.commands.registerCommand('githubSan.diffWithDiffSan', async (...args: unknown[]) => {
       await handleDiffWithDiffSan(args);
@@ -114,10 +392,29 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
   );
 
+  historyController = new FileHistoryController(context);
+  repoScopeController = new RepoScopeController(context);
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(
+      LOCATOR_VIEW_ID,
+      new LocatorViewProvider(context),
+      { webviewOptions: { retainContextWhenHidden: true } },
+    ),
+  );
+
   void setupGitExtensionIntegration(context, activeExtensionPushes);
 }
 
-export function deactivate(): void {}
+export function deactivate(): void {
+  historyController = null;
+  repoScopeController = null;
+  try {
+    opencodeServers?.dispose();
+  } catch {
+    // Ignore shutdown errors.
+  }
+  opencodeServers = null;
+}
 
 function jumpToDetailsTag(direction: 'prev' | 'next'): void {
   const editor = vscode.window.activeTextEditor;
@@ -181,6 +478,385 @@ async function handleCopyPath(args: readonly unknown[]): Promise<void> {
   }
   await vscode.env.clipboard.writeText(targetPath);
   vscode.window.showInformationMessage(`Path copied: ${targetPath}`);
+}
+
+async function handleOpenInOpencode(args: readonly unknown[]): Promise<void> {
+  const editorCtx = getActiveEditorContext();
+  const extracted = extractFilePaths(args, editorCtx);
+  const targetPath = extracted.paths[0];
+  if (!targetPath) {
+    vscode.window.showWarningMessage('Select a local file first.');
+    return;
+  }
+  const absPath = path.resolve(targetPath);
+  const serverRoot = pickServerRoot(absPath, getLocalWorkspaceDirs());
+  const configPath = vscode.workspace.getConfiguration('githubSan').get<string>('opencodeBin');
+  const executable = resolveOpencodeBinary({ configPath });
+  if (!executable) {
+    vscode.window.showErrorMessage(
+      'Could not find the OpenCode CLI. Install OpenCode (https://opencode.ai) or set githubSan.opencodeBin.',
+    );
+    return;
+  }
+  if (!opencodeServers) {
+    opencodeServers = new OpencodeServerManager();
+  }
+  const manager = opencodeServers;
+  try {
+    const prepared = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: 'Opening OpenCode GUI...',
+        cancellable: true,
+      },
+      async (progress, token) => {
+        const isCancelled = (): boolean => token.isCancellationRequested;
+        const server = await manager.ensureServer(serverRoot, {
+          executable,
+          onProgress: (message) => progress.report({ message }),
+          isCancelled,
+        });
+        if (isCancelled()) {
+          throw new Error('Open in OpenCode cancelled.');
+        }
+        const title = sessionTitleFor(serverRoot, absPath);
+        progress.report({ message: `Preparing chat context for ${path.basename(absPath)}...` });
+        const sessionId = await createSession(server.origin, server.password, title);
+        await addFileContext(server.origin, server.password, sessionId, absPath);
+        return { ...server, sessionId, title };
+      },
+    );
+    openOpencodeWebview(prepared.title, prepared.origin, prepared.password, prepared.sessionId);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (!/cancelled/i.test(message)) {
+      vscode.window.showErrorMessage(`Open in OpenCode failed: ${message}`);
+    }
+  }
+}
+
+function openOpencodeWebview(title: string, origin: string, password: string, sessionId: string): void {
+  const panel = vscode.window.createWebviewPanel(
+    'githubSan.opencodeGui',
+    `OpenCode — ${title}`,
+    vscode.ViewColumn.Beside,
+    // NOTE: enableScripts must stay true. With it false, VS Code sandboxes the
+    // whole webview and sandbox flags accumulate down the frame tree, so the
+    // iframed OpenCode app could not run any scripts (blank noscript page).
+    // Our own page ships no scripts; only the iframed app executes code.
+    { enableScripts: true, retainContextWhenHidden: true },
+  );
+  const url = sessionWebUrl(origin, password, sessionId).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+  panel.webview.html =
+    '<!DOCTYPE html><html><head><meta charset="utf-8">' +
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; ' +
+    'frame-src http://127.0.0.1:* http://localhost:*; style-src \'unsafe-inline\';">' +
+    '</head><body style="margin:0;padding:0;overflow:hidden;background-color:var(--vscode-editor-background);">' +
+    `<iframe src="${url}" title="OpenCode GUI" style="border:0;width:100vw;height:100vh;" ` +
+    'sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"></iframe>' +
+    '</body></html>';
+}
+
+async function handleShowFileHistory(args: readonly unknown[]): Promise<void> {
+  const editorCtx = getActiveEditorContext();
+  const extracted = extractFilePaths(args, editorCtx);
+  const targetPath = extracted.paths[0];
+  if (!targetPath) {
+    vscode.window.showWarningMessage('Select a local file inside a Git repository first.');
+    return;
+  }
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(targetPath);
+  } catch {
+    vscode.window.showWarningMessage(`File not found: ${targetPath}`);
+    return;
+  }
+  if (!stat.isFile()) {
+    vscode.window.showWarningMessage('Git file history needs a file (not a folder).');
+    return;
+  }
+  const loc = findGitLocation(targetPath);
+  if (!loc) {
+    vscode.window.showWarningMessage(`Not inside a Git repository: ${targetPath}`);
+    return;
+  }
+  const relPath = path.relative(loc.repoRoot, path.resolve(targetPath)).split(path.sep).join('/');
+  if (!relPath || relPath.startsWith('..')) {
+    vscode.window.showWarningMessage(`File is outside its Git repository: ${targetPath}`);
+    return;
+  }
+
+  if (!historyController) {
+    vscode.window.showErrorMessage('Git History view is not initialized.');
+    return;
+  }
+  await historyController.showFile({
+    fsPath: path.resolve(targetPath),
+    repoRoot: loc.repoRoot,
+    relPath,
+  });
+}
+
+function activeHistoryDiffTab(): {
+  tab: vscode.Tab;
+  key: string;
+  input: vscode.TabInputTextDiff;
+} | null {
+  const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+  const input = tab?.input;
+  if (!tab || !(input instanceof vscode.TabInputTextDiff) || input.modified.scheme !== 'file') {
+    return null;
+  }
+  return { tab, key: path.resolve(input.modified.fsPath), input };
+}
+
+async function handleHistoryHunkNav(action: 'next' | 'prev'): Promise<void> {
+  const builtin =
+    action === 'next'
+      ? 'workbench.action.compareEditor.nextChange'
+      : 'workbench.action.compareEditor.previousChange';
+  const found = activeHistoryDiffTab();
+  if (!found || !historyDiffRegistry.has(found.key)) {
+    await vscode.commands.executeCommand(builtin);
+    return;
+  }
+  const now = Date.now();
+  if (
+    lastHunkNav &&
+    lastHunkNav.action === action &&
+    lastHunkNav.key === found.key &&
+    now - lastHunkNav.time <= DOUBLE_PRESS_MS
+  ) {
+    lastHunkNav = null;
+    await advanceHistoryFile(found.tab, found.key, action === 'next' ? 1 : -1);
+    return;
+  }
+  await vscode.commands.executeCommand(builtin);
+  lastHunkNav = { key: found.key, action, time: Date.now() };
+}
+
+async function advanceHistoryFile(tab: vscode.Tab, key: string, dir: 1 | -1): Promise<void> {
+  const entry = historyDiffRegistry.get(key);
+  if (!entry || entry.files.length === 0) {
+    vscode.window.showInformationMessage('No other files recorded for this commit.');
+    return;
+  }
+  let idx = entry.files.findIndex((f) => f.path === entry.relPath);
+  if (idx < 0) {
+    idx = dir > 0 ? -1 : 0;
+  }
+  const nextIdx = idx + dir;
+  if (nextIdx < 0 || nextIdx >= entry.files.length) {
+    vscode.window.showInformationMessage(
+      dir > 0
+        ? `Already at the last file in ${entry.shortHash} (${entry.files.length} file(s)).`
+        : `Already at the first file in ${entry.shortHash} (${entry.files.length} file(s)).`,
+    );
+    return;
+  }
+  const target = entry.files[nextIdx];
+  const keepPreview = tab.isPreview;
+  await vscode.window.tabGroups.close(tab);
+  historyDiffRegistry.delete(key);
+  await openCommitFileDiff(
+    entry.repoRoot,
+    target.path,
+    target.oldPath ?? target.path,
+    path.basename(target.path),
+    { hash: entry.hash, shortHash: entry.shortHash, subject: entry.subject },
+    keepPreview,
+  );
+  await historyController?.revealFile(entry.repoRoot, entry.hash, target.path);
+  if (dir > 0) {
+    // Cursor starts above all hunks, so one step lands on the first hunk.
+    await vscode.commands.executeCommand('workbench.action.compareEditor.nextChange');
+  } else {
+    // Step through every hunk to land on the last one (bounded for huge diffs).
+    const hunks = await countDiffHunks(entry.repoRoot, entry.hash, target.path).catch(() => 0);
+    const steps = Math.min(Math.max(hunks, 0), MAX_LANDING_STEPS);
+    for (let i = 0; i < steps; i++) {
+      await vscode.commands.executeCommand('workbench.action.compareEditor.nextChange');
+    }
+  }
+}
+
+async function openCommitFileDiff(
+  repoRoot: string,
+  relPath: string,
+  parentRelPath: string,
+  displayBase: string,
+  commit: CommitRef,
+  preview = false,
+): Promise<void> {
+  // Side-by-side diff of parent vs this commit (F1 / Shift+F1 jump between hunks,
+  // double-press crosses into the next/previous file of the same commit).
+  const [materialized, siblings] = await Promise.all([
+    materializeCommitFileDiff(repoRoot, relPath, parentRelPath, displayBase, commit),
+    listCommitFiles(repoRoot, commit.hash).catch((): CommitFile[] => []),
+  ]);
+  historyDiffRegistry.set(path.resolve(materialized.rightFile), {
+    repoRoot,
+    hash: commit.hash,
+    shortHash: commit.shortHash,
+    subject: commit.subject,
+    relPath,
+    files: siblings,
+  });
+  if (preview) {
+    await vscode.commands.executeCommand(
+      'vscode.diff',
+      vscode.Uri.file(materialized.leftFile),
+      vscode.Uri.file(materialized.rightFile),
+      materialized.title,
+      { preview: true },
+    );
+    return;
+  }
+  await vscode.commands.executeCommand(
+    'vscode.diff',
+    vscode.Uri.file(materialized.leftFile),
+    vscode.Uri.file(materialized.rightFile),
+    materialized.title,
+  );
+}
+
+/**
+ * Open a commit as a proper side-by-side diff, preferring the file the user
+ * invoked history on (the tree target) over the first changed file.
+ */
+async function openCommitFirstFile(repoRoot: string, commit: CommitRef): Promise<void> {
+  let files: CommitFile[];
+  try {
+    files = await listCommitFiles(repoRoot, commit.hash);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    vscode.window.showErrorMessage(`Could not list commit files: ${message}`);
+    return;
+  }
+  const target = historyController?.provider.getTarget();
+  const preferred = pickPreferredFile(
+    files,
+    target && target.repoRoot === repoRoot ? target.relPath : null,
+  );
+  if (!preferred) {
+    vscode.window.showInformationMessage(`No files changed in ${commit.shortHash}.`);
+    return;
+  }
+  await openCommitFileDiff(
+    repoRoot,
+    preferred.path,
+    preferred.oldPath ?? preferred.path,
+    path.basename(preferred.path),
+    commit,
+    true,
+  );
+  await historyController?.revealFile(repoRoot, commit.hash, preferred.path);
+}
+
+/** Launch local-diff-san on an explicit left/right file pair. */
+async function launchFilePairWithDiffSan(leftFile: string, rightFile: string, label: string): Promise<void> {
+  const configPath = vscode.workspace.getConfiguration('githubSan').get<string>('diffSanExecutable');
+  const result = await launchOrReuseDiffSan(
+    () => resolveExecutable({ configPath, workspaceDirs: getLocalWorkspaceDirs() }),
+    { mode: 'TWO_FILES', label, arguments: [leftFile, rightFile] },
+  );
+  if (!result.started) {
+    vscode.window.showErrorMessage(`diff_san failed: ${result.errorMessage ?? 'Unknown error'}`);
+  }
+}
+
+/** Open a file revision's commit diff in the local-diff-san GUI. */
+async function diffHistoryFileWithDiffSan(
+  repoRoot: string,
+  relPath: string,
+  parentRelPath: string,
+  displayBase: string,
+  commit: CommitRef,
+): Promise<void> {
+  let materialized;
+  try {
+    materialized = await materializeCommitFileDiff(repoRoot, relPath, parentRelPath, displayBase, commit);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    vscode.window.showErrorMessage(`Could not load file revisions: ${message}`);
+    return;
+  }
+  await launchFilePairWithDiffSan(
+    materialized.leftFile,
+    materialized.rightFile,
+    `Diff file at ${commit.shortHash} (diff_san)`,
+  );
+}
+
+async function openFileAtRevision(
+  repoRoot: string,
+  hash: string,
+  shortHash: string,
+  relPath: string,
+  displayBase: string,
+): Promise<void> {
+  const at = await getFileContentAtCommit(repoRoot, hash, relPath);
+  if (!at.found) {
+    vscode.window.showWarningMessage(`File did not exist at ${shortHash}.`);
+    return;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-history-'));
+  const tmpFile = path.join(
+    tmpDir,
+    `${path.parse(displayBase).name}.${shortHash}${path.extname(displayBase)}`,
+  );
+  fs.writeFileSync(tmpFile, at.content, 'utf8');
+  const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(tmpFile));
+  await vscode.window.showTextDocument(doc, { preview: true });
+}
+
+async function showCommitPatchDoc(
+  repoRoot: string,
+  hash: string,
+  shortHash: string,
+  subject: string,
+): Promise<void> {
+  let patch: string;
+  try {
+    patch = await getCommitPatch(repoRoot, hash, '.');
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    vscode.window.showErrorMessage(`Could not load patch: ${message}`);
+    return;
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-history-'));
+  const safeSubject = truncateSubject(subject).replace(/[^\w.\- ]+/g, '').trim().replace(/\s+/g, '_');
+  const tmpFile = path.join(tmpDir, `${shortHash}${safeSubject ? `_${safeSubject}` : ''}.diff`);
+  fs.writeFileSync(tmpFile, patch, 'utf8');
+  const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(tmpFile));
+  await vscode.window.showTextDocument(doc, { preview: true });
+}
+
+async function copyCommitPatch(repoRoot: string, hash: string, shortHash: string): Promise<void> {
+  try {
+    const patch = await getCommitPatch(repoRoot, hash, '.');
+    await vscode.env.clipboard.writeText(patch);
+    vscode.window.showInformationMessage(`Patch copied: ${shortHash}`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    vscode.window.showErrorMessage(`Could not copy patch: ${message}`);
+    return;
+  }
+}
+
+async function openCommitOnGitHub(repoRoot: string, hash: string): Promise<void> {
+  const remoteRes = await runGit(repoRoot, 'config', '--get', 'remote.origin.url');
+  const base = parseGithubBaseUrl(remoteRes.exitCode === 0 ? remoteRes.stdout : null);
+  if (!base) {
+    vscode.window.showWarningMessage('No GitHub remote found for this repository.');
+    return;
+  }
+  await vscode.env.openExternal(vscode.Uri.parse(`${base}/commit/${hash}`));
+}
+
+function truncateSubject(subject: string, max = 60): string {
+  return subject.length > max ? `${subject.slice(0, max - 1)}…` : subject;
 }
 
 async function handleDiffWithDiffSan(args: readonly unknown[]): Promise<void> {
@@ -285,7 +961,7 @@ async function handleCommitAndPush(
         }),
     );
 
-    void vscode.commands.executeCommand('git.refresh');
+    void refreshBuiltInGitRepo(repoRoot);
 
     if (result.nothingToDo) {
       vscode.window.showInformationMessage(`Nothing to commit or push in ${path.basename(repoRoot)}.`);
@@ -541,7 +1217,7 @@ async function autoPushSubmodulesSilently(repoRoot: string, gitApi: GitApiLike):
       return;
     }
     if (result.pushedSubmodules.length > 0 && gitApi.repositories.length > 0) {
-      void vscode.commands.executeCommand('git.refresh');
+      void refreshBuiltInGitRepo(repoRoot);
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -646,6 +1322,15 @@ async function saveUnsavedDocuments(targetPaths: readonly string[], plan: DiffPl
       await doc.save();
     }
   }
+}
+
+function activeEditorRepoRoot(): string | null {
+  const editor = vscode.window.activeTextEditor;
+  const fsPath = editor?.document.uri.scheme === 'file' ? editor.document.uri.fsPath : null;
+  if (!fsPath) {
+    return null;
+  }
+  return findGitLocation(fsPath)?.repoRoot ?? null;
 }
 
 function getActiveEditorContext(): ActiveEditorContextLike | null {

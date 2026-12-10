@@ -1,5 +1,95 @@
 # Changelog
 
+## 1.15.0
+
+- Locate view now matches folders too: directory matches (bold, trailing `/`) list first, shallow-first; Enter/click on a folder reveals it in the Explorer tree, files behave as before.
+
+## 1.14.0
+
+- New **Locate** view in the Explorer sidebar: an inline filter box over workspace files, mirroring the Repositories view interaction — type to list matches (capped at 200, debounced, cancellable), Enter opens the first match pinned and reveals it in the Explorer tree, clicking opens a preview tab.
+
+## 1.13.4
+
+- Fixed a spurious untitled "Choose a repository" picker after every push/pull/sync: the extension invoked bare `git.refresh`, which core Git registers as repository-scoped and resolves via a repo picker whenever 2+ repositories are open. Refreshes are now repo-scoped (`git.refresh` with the repo Uri, skipped when core has no matching repo open) — or skipped, since core self-refreshes through its watchers.
+
+## 1.13.3
+
+- Sync and Pull no longer run a bare `git pull` (which aborted with "Need to specify how to reconcile divergent branches" when `pull.rebase` is unconfigured). Both now go through the same fetch-and-rebase integrator as the push paths: rebase-only, clean abort with no work lost, and safe submodule-pointer auto-resolution.
+
+## 1.13.2
+
+- Commit & Push / Push Submodules & Repository now fetch and rebase (never merge) local commits onto the fetched remote tip before pushing, so `! [rejected] (fetch first)` non-fast-forward failures heal automatically; dirty trees still refuse with a Sync/Pull message, moved submodule pointers are recorded in their own commit first, and submodule-pointer conflicts auto-resolve to the merged pushed tip when safe (otherwise the rebase aborts cleanly with no work lost).
+
+## 1.13.1
+
+- Fixed the OpenCode GUI panel rendering a blank "You need to enable JavaScript" page: the VS Code webview itself must allow scripts (sandbox flags accumulate down the frame tree, so the iframed app could not run any code).
+
+## 1.13.0
+
+- **Open in OpenCode GUI** (right-click a file in Explorer, editor, or editor tab): opens the OpenCode web GUI in the opposite editor pane, served from the file's project folder (same models/setup as the terminal), with a fresh session titled after the file and the file pre-attached as `@path` context — nothing is sent until you type. Servers are reused per project and shut down with the window (`githubSan.opencodeBin` overrides CLI auto-detection).
+
+## 1.12.0
+
+- Repositories and Changes are now inline webview panels: a filter box lives at the top of Repositories (live filtering, Enter jumps to the first match), and the commit message box lives at the top of Changes (prepopulated with the change summary, Ctrl+Enter-free Commit/Commit & Push buttons beside it, Reset restores the suggestion). Trees still start expanded, remember manual collapses, and right-clicking any row opens a context menu with the same actions as before (diffs, sync/pull/push, copy path, GitHub links).
+
+## 1.11.0
+
+- The commit message is now an inline box in the Source Control sidebar (Github-san section, same place as the repo trees) — prepopulated with a generated change summary like `Update 3 files in content, vedAH_yajuH`, refreshed with the tree without clobbering text you typed. Ctrl+Enter (or ✓) commits, Commit & Push and Reset-to-suggestion sit on its title bar.
+
+## 1.10.0
+
+- Repositories view title gains Expand All, Collapse All, and Find Repository (fuzzy search that reveals the repo and scopes the Changes view to it).
+- Right-clicking an Outgoing/Incoming commit in the Changes view now offers Diff Commit with diff_san, Show Commit Patch, Open on GitHub, Copy Hash, and Copy Patch.
+
+## 1.9.1
+
+- The Repositories and Changes trees now start fully expanded (your manual collapse choices are still remembered afterwards).
+
+## 1.9.0
+
+- The Changes view now also lists repositories that are only ahead/behind (no working-tree edits), with expandable Outgoing/Incoming commit groups — clicking a commit opens its patch, so scoped ahead/behind counts are no longer a dead-end "No changes" message.
+- New per-repository **Sync** (inline ⟳ button on repository rows: pull, then push anything ahead) and **Pull** (right-click, works in plain repos and submodules) actions.
+- Repositories that are only ahead/behind (no working-tree edits) appear with expandable Outgoing/Incoming commit groups instead of a bare "No changes" message; clicking a directory inside a repository scopes to just that subdirectory (changes and sync lists filtered by path); refreshes coalesce and re-run on window focus so the views cannot get stuck stale.
+
+## 1.8.0
+
+- New **Repositories** and **Changes** views in the Source Control sidebar: repositories under the project folder shown as a directory tree with per-repo sync icons (`↑`/`↓`/dirty counts, branch, no-upstream/diverged states). Clicking a directory scopes the Changes view to repos below it (title shows the scope, `✕` clears it); changed files render as a tree and click through to HEAD↔working-tree diffs. Title-bar **Commit** / **Commit & Push** act on every repo in scope with one message (deepest-first, submodule-aware pushes).
+- Right-click any repository row for single-repo Commit & Push, Push Submodules, Open on GitHub, Copy Path; right-click a changed file for Copy Path, Open on GitHub, or Diff with diff_san.
+
+## 1.7.1
+
+- Clicking a commit in the Git History view now opens the diff of the file history was invoked on (matched by new or pre-rename path), falling back to the first changed file only when it took no part in the commit.
+
+## 1.7.0
+
+- Right-click a commit in the Git History view → **Diff Commit with diff_san** (single-file commits open directly, multi-file commits ask which file).
+- Right-click inside a history diff editor → **Diff with diff_san** opens that tab's own parent-vs-commit pair in local-diff-san (the repo-based action hides there since temp files live outside any Git repo).
+
+## 1.6.0
+
+- Clicking a commit in the Git History view now opens its first changed file as a proper side-by-side diff (raw patch stays available via right-click → Show Commit Patch), and the tree selects the file whose diff is open (including after double-F1 / double-Shift+F1 file jumps).
+- Right-click a file in the history tree → **Diff with diff_san** opens that file's parent-vs-commit diff in local-diff-san.
+
+## 1.5.0
+
+- In commit diffs, double-press **F1** to close the current file and open the next file changed in the same commit (landing on its first hunk); double-press **Shift+F1** for the previous file (landing on its last hunk). Single presses still step between hunks, and a message tells you when there is no next/previous file.
+
+## 1.4.0
+
+- **Show Git File History** now opens a persistent **Git History** side-bar view instead of popups: commits for the file (newest first, follows renames) with each commit expandable to the files it changed (Added/Modified/Deleted/Renamed status). Click a file for its parent-vs-commit diff (F1 / Shift+F1 jump between hunks), click a commit for its full patch, and right-click any row for Open at Revision, Copy Hash/Patch, or Open Commit on GitHub. The view follows the active file (toggle in the title bar, `githubSan.fileHistoryFollowActiveEditor`).
+
+## 1.3.2
+
+- **Show Git File History** now offers **Show files changed in this commit** at the commit confirmation step: pick any file from that commit (with Added/Modified/Deleted/Renamed status) to open its parent-vs-commit diff, staying in the picker to diff further files.
+
+## 1.3.1
+
+- In commit diffs opened via **Show Git File History**, **F1** jumps to the next diff hunk and **Shift+F1** to the previous one (scoped to history diff tabs only, so F1 still opens the command palette everywhere else).
+
+## 1.3.0
+
+- Added **Show Git File History** (`githubSan.showFileHistory`) to Explorer, Editor, Editor Tab, and Source Control context menus: pick a commit from the file's history (newest first, follows renames), then view a side-by-side diff for that commit, open the file at that commit (read-only), copy the commit hash or full patch, or open the commit on GitHub.
+
 ## 1.2.4
 
 - Added **Commit & Push** (`githubSan.commitAndPush`) to Explorer, Editor, and Editor Tab context menus (plus Command Palette) to save, stage/commit, and push the enclosing Git repository (and any ahead submodules).

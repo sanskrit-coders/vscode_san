@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { runGitWithOptions } from './gitHubUrlResolver';
 import {
+  fetchAndIntegrateRemote,
   formatFailureSummary,
   hasFailures,
   pushPendingSubmodules,
@@ -150,15 +151,21 @@ export async function inspectRepoCommitState(
   };
 }
 
+export interface StageCommitResult {
+  readonly committed: boolean;
+  readonly stagedAll: boolean;
+  readonly state: RepoCommitState;
+}
+
 /**
- * Commits staged changes (or stages all changes with `git add -A` if nothing is staged)
- * and pushes submodules bottom-up plus `repoRoot`.
+ * Commits working tree changes (staging everything with `git add -A` when
+ * nothing is staged yet). Push-neutral: callers decide whether to push.
  */
-export async function commitAndPushRepo(
+export async function stageAndCommit(
   repoRoot: string,
   commitMessage?: string,
   options: CommitAndPushOptions = {},
-): Promise<CommitAndPushResult> {
+): Promise<StageCommitResult> {
   const state = await inspectRepoCommitState(repoRoot, options.env);
 
   let committed = false;
@@ -195,20 +202,20 @@ export async function commitAndPushRepo(
       throw new Error(extractGitError(commitRes.stderr, commitRes.stdout, 'git commit failed'));
     }
     committed = true;
-  } else if (state.aheadCount === 0 && !state.needsInitialPush) {
-    return {
-      committed: false,
-      stagedAll: false,
-      pushedRepo: false,
-      pushedSubmodules: [],
-      nothingToDo: true,
-    };
   }
 
-  if (options.isCancelled?.()) {
-    throw new Error('Commit & Push cancelled.');
-  }
+  return { committed, stagedAll, state };
+}
 
+/**
+ * Pushes `repoRoot` (setting upstream with `-u` on first push) after pushing
+ * any ahead submodules bottom-up. Push-neutral about commits.
+ */
+export async function pushRepoAndSubmodules(
+  repoRoot: string,
+  state: RepoCommitState,
+  options: CommitAndPushOptions = {},
+): Promise<{ pushedSubmodules: readonly string[] }> {
   let pushResult: PushResult;
   if (!state.hasUpstream && state.currentBranch) {
     const remoteName = await pickDefaultRemote(repoRoot, options.env);
@@ -227,6 +234,13 @@ export async function commitAndPushRepo(
     if (options.isCancelled?.()) {
       throw new Error('Repository push cancelled.');
     }
+    await fetchAndIntegrateRemote(repoRoot, {
+      remoteName,
+      branchName: state.currentBranch,
+      onProgress: options.onProgress,
+      isCancelled: options.isCancelled,
+      env: options.env,
+    });
     options.onProgress?.(`Pushing ${path.basename(repoRoot)} to ${remoteName}/${state.currentBranch}...`);
     const pushRes = await runGitWithOptions(
       repoRoot,
@@ -247,12 +261,41 @@ export async function commitAndPushRepo(
       throw new Error(formatFailureSummary(pushResult));
     }
   }
+  return { pushedSubmodules: pushResult.pushedSubmodules };
+}
+
+/**
+ * Commits staged changes (or stages all changes with `git add -A` if nothing is staged)
+ * and pushes submodules bottom-up plus `repoRoot`.
+ */
+export async function commitAndPushRepo(
+  repoRoot: string,
+  commitMessage?: string,
+  options: CommitAndPushOptions = {},
+): Promise<CommitAndPushResult> {
+  const { committed, stagedAll, state } = await stageAndCommit(repoRoot, commitMessage, options);
+
+  if (!state.hasChanges && state.aheadCount === 0 && !state.needsInitialPush) {
+    return {
+      committed: false,
+      stagedAll: false,
+      pushedRepo: false,
+      pushedSubmodules: [],
+      nothingToDo: true,
+    };
+  }
+
+  if (options.isCancelled?.()) {
+    throw new Error('Commit & Push cancelled.');
+  }
+
+  const { pushedSubmodules } = await pushRepoAndSubmodules(repoRoot, state, options);
 
   return {
     committed,
     stagedAll,
     pushedRepo: true,
-    pushedSubmodules: pushResult.pushedSubmodules,
+    pushedSubmodules,
     nothingToDo: false,
   };
 }
