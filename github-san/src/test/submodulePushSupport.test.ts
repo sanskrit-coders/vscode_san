@@ -343,6 +343,39 @@ test('fetchAndIntegrateRemote rebases a clean diverged branch so push succeeds',
   }
 });
 
+test('fetchAndIntegrateRemote fetches only the tracked branch', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-integrate-scoped-'));
+  try {
+    const env = await makeIsolatedGitEnv(root);
+    const { bare, work } = await initPushablePair(root, env, 'note.md');
+    // Advance an unrelated remote branch while main stays in sync.
+    const other = path.join(root, 'other');
+    await gitSuccess(root, env, 'clone', bare, other);
+    await gitSuccess(other, env, 'checkout', '-B', 'side');
+    fs.writeFileSync(path.join(other, 'side.md'), 'side work\n', 'utf8');
+    await gitSuccess(other, env, 'add', 'side.md');
+    await gitSuccess(other, env, 'commit', '-m', 'side change');
+    await gitSuccess(other, env, 'push', '-u', 'origin', 'side');
+    await gitSuccess(work, env, 'fetch', 'origin', 'side');
+
+    const staleSide = await gitSuccess(work, env, 'rev-parse', 'origin/side');
+    await gitSuccess(other, env, 'checkout', '-q', 'side');
+    fs.writeFileSync(path.join(other, 'side.md'), 'side work v2\n', 'utf8');
+    await gitSuccess(other, env, 'commit', '-am', 'side change 2');
+    await gitSuccess(other, env, 'push', 'origin', 'side');
+
+    // Main is up to date, so this is a no-op — and it must not refresh the
+    // unrelated tracking ref either (scoped fetch, not fetch-all).
+    assert.deepEqual(await fetchAndIntegrateRemote(work, { env }), {
+      integrated: false,
+      remoteName: 'origin',
+    });
+    assert.equal(await gitSuccess(work, env, 'rev-parse', 'origin/side'), staleSide);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('fetchAndIntegrateRemote aborts conflicts cleanly without losing work', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-integrate-conflict-'));
   try {

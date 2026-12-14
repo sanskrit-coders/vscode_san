@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.19.0
+
+- New **Copy Hugo Path** (`Github-san: Copy Hugo Path`, right-click in Explorer/Editor/tab, `Ctrl+Shift+C`): copies the root-relative `js_include`-style URL for the file or folder — `/<repo>/content/…` without the `.md` suffix (`_index.md` collapses to its directory) and `/<repo>/static/…` with the file name kept. `Ctrl+Shift+C` no longer triggers VS Code's built-in Copy Relative Path (terminal copy still works when the terminal is focused).
+
+## 1.18.3
+
+- Fixed Locate folder matching for multi-segment queries: `mAdhvam/content/` now lists the directory itself (matched against the relative dir path) instead of only files within it; single-word queries keep precise basename matching, and folders are derived from both file probes so directly-matched files resolve their directory too.
+
+## 1.18.2
+
+- Fixed unreadable selected rows in the Repositories view: the branch summary, chevron, in-scope tag, and row buttons now use the active-selection foreground instead of staying grey (or link-blue) on the blue selection background.
+
+## 1.18.1
+
+- Fixed repeated fetch timeouts on giant repositories: sync now fetches only the tracked branch instead of every ref (a 46 GB repo's full fetch took over 4 minutes against a 60 s budget), network timeouts for fetch/push are 10 minutes, cancel actually aborts the in-flight git process, and `GIT_TERMINAL_PROMPT=0` fails auth prompts fast instead of stalling. Cancelled operations also no longer surface as scope failure toasts.
+
+## 1.18.0
+
+- Failure toasts across the commit/push/sync/pull flows now carry a Retry button that re-runs the failed action (scope-wide Commit/Commit & Push reuses the live message box; single-repo Commit & Push reuses the already-typed message instead of prompting again).
+
+## 1.17.1
+
+- Fixed Locate regex missing matches for multi-segment patterns: the indexed prefilter now probes every usable literal chunk (file-name plus directory-contents probes each) instead of only the longest one, so `.*kalpAntaram/.*dharmaH` finds the `dharmaH` folder and its files instead of drowning in the whole-repo probe. Literal searches with no matches and regex-looking text now suggest the `.*` toggle / `/…/` syntax.
+
+## 1.17.0
+
+- Locate now honors VS Code directory exclusions: the union of enabled `files.exclude` and `search.exclude` patterns is passed to every file probe (previously only the `files.exclude` core defaults applied, so `search.exclude` entries like build output still surfaced).
+- Fixed `build_github`-style phantom repositories: repo discovery skips Hugo publish output (`build_github`, `public`), and directory resolution verifies `.git`-pointer ownership — a pointer whose gitdir claims a different worktree (or none of its own) no longer registers as a repo root, so build output shadowing another repo's gitdir resolves upward to the genuine enclosing repository instead.
+
+## 1.16.1
+
+- Fixed Locate regex search missing matches in large workspaces: regex mode previously scanned a blind capped file listing, so distinctive targets never entered the candidate pool. It now derives an indexed glob prefilter from the longest literal chunk of the pattern (e.g. `.*vAtsya-varadaH` probes `*vAtsya-varadaH*`) and filters in memory as before.
+
+## 1.16.0
+
+- Locate view accepts regular expressions: a `.*` toggle button switches the box into regex mode, and `/pattern/` or `/pattern/flags` works inline regardless of the toggle. Regexes match workspace-relative paths (files and folders alike); invalid patterns report inline instead of searching.
+
 ## 1.15.0
 
 - Locate view now matches folders too: directory matches (bold, trailing `/`) list first, shallow-first; Enter/click on a folder reveals it in the Explorer tree, files behave as before.

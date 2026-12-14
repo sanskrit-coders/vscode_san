@@ -108,11 +108,34 @@ test('discoverRepos finds nested repos without descending into noise', () => {
   fs.mkdirSync(path.join(nested, '.git'));
   fs.mkdirSync(path.join(ignored, '.git'));
 
+  // Hugo-style build output shadowing another repo's gitdir must neither be
+  // listed nor descended into.
+  const buildGithub = path.join(root, 'build_github');
+  fs.mkdirSync(buildGithub, { recursive: true });
+  fs.writeFileSync(path.join(buildGithub, '.git'), 'gitdir: ../.git/modules/shadow\n', 'utf8');
+
+  // A stale pointer under an ordinary (non-excluded) name must also be
+  // skipped: its gitdir claims a different worktree.
+  const elsewhere = path.join(root, 'elsewhere');
+  const shadowGitDir = path.join(root, '.git', 'modules', 'shadow');
+  fs.mkdirSync(shadowGitDir, { recursive: true });
+  fs.mkdirSync(elsewhere, { recursive: true });
+  fs.writeFileSync(
+    path.join(shadowGitDir, 'config'),
+    `[core]\n\trepositoryformatversion = 0\n\tworktree = ${elsewhere}\n`,
+    'utf8',
+  );
+  const stale = path.join(root, 'stale_checkout');
+  fs.mkdirSync(stale, { recursive: true });
+  fs.writeFileSync(path.join(stale, '.git'), 'gitdir: ../.git/modules/shadow\n', 'utf8');
+
   const found = discoverRepos(root, 6);
   assert.ok(found.includes(repoA), 'top-level repo found');
   assert.ok(found.includes(nested), 'nested repo found');
   assert.ok(!found.includes(ignored), 'node_modules must not be descended into');
   assert.ok(!found.includes(plain), 'plain dirs are not repos');
+  assert.ok(!found.includes(buildGithub), 'hugo publish output must not be listed as a repo');
+  assert.ok(!found.includes(stale), 'stale gitdir pointers must not be listed as repos');
 });
 
 test('buildFileTree nests files by directory', () => {

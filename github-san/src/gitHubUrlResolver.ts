@@ -26,6 +26,8 @@ export interface CommandResult {
 export interface RunGitOptions {
   readonly timeoutMs?: number;
   readonly env?: NodeJS.ProcessEnv;
+  /** Aborts the spawned process when triggered (wires progress cancellation through). */
+  readonly signal?: AbortSignal;
 }
 
 const REMOTE_SECTION_PATTERN = /^\[remote\s+"([^"]+)"\s*]$/;
@@ -50,7 +52,11 @@ export function findGitLocation(target: string): GitLocation | null {
     }
     if (isFileSafe(dotGit)) {
       const resolvedGitDir = resolveGitDirFile(current, dotGit);
-      if (resolvedGitDir && isDirectorySafe(resolvedGitDir)) {
+      if (
+        resolvedGitDir &&
+        isDirectorySafe(resolvedGitDir) &&
+        gitDirOwnsWorktree(resolvedGitDir, current)
+      ) {
         return { repoRoot: current, gitDir: resolvedGitDir };
       }
     }
@@ -61,6 +67,45 @@ export function findGitLocation(target: string): GitLocation | null {
     current = parent;
   }
   return null;
+}
+
+/**
+ * Maps a local file/folder path to the root-relative Hugo URL form used by
+ * `js_include` directives (see the website skill's include resolution rules):
+ * the path is made relative to the `vishvAsa` org directory when present
+ * (otherwise to the parent of `repoRoot`), prefixed with `/`, and `content/`
+ * markdown files lose their `.md` suffix (`_index.md` collapses to its
+ * directory), while `static/` paths keep their file name exactly.
+ */
+export function toHugoIncludePath(fsPath: string, options: { repoRoot?: string | null } = {}): string {
+  const normalized = path.resolve(fsPath);
+  const segments = normalized.split(path.sep).filter(Boolean);
+
+  let body: string[];
+  const orgIndex = segments.indexOf('vishvAsa');
+  if (orgIndex >= 0 && orgIndex < segments.length - 1) {
+    body = segments.slice(orgIndex + 1);
+  } else if (options.repoRoot) {
+    const repoRoot = path.resolve(options.repoRoot);
+    const rel = path.relative(repoRoot, normalized);
+    const relSegments = rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) ? rel.split(path.sep).filter(Boolean) : [];
+    body = [path.basename(repoRoot), ...relSegments];
+  } else {
+    body = segments;
+  }
+
+  const treeIndex = body.findIndex((segment) => segment === 'content' || segment === 'static');
+  const tree = treeIndex >= 0 ? body[treeIndex] : null;
+  if (tree === 'content' && body.length > 0) {
+    const last = body[body.length - 1];
+    if (last === '_index.md' && body.length > 1) {
+      body = body.slice(0, -1);
+    } else if (last.toLowerCase().endsWith('.md')) {
+      body = [...body.slice(0, -1), last.slice(0, -3)];
+    }
+  }
+
+  return `/${body.join('/')}`;
 }
 
 /**
@@ -222,6 +267,62 @@ function resolveGitDirFile(repoRoot: string, dotGitFile: string): string | null 
   return null;
 }
 
+/**
+ * True when `gitDir`'s config claims `currentDir` as its worktree, or when it
+ * carries no worktree claim at all (main repositories, linked worktrees).
+ * A `core.worktree` pointing elsewhere means the `.git` pointer file is stale
+ * — e.g. build output shadowing another repository's gitdir — so the
+ * directory is not a repository root and lookup continues upward.
+ */
+function gitDirOwnsWorktree(gitDir: string, currentDir: string): boolean {
+  const claimed = readCoreWorktree(gitDir);
+  if (claimed === null) {
+    return true;
+  }
+  return samePath(claimed, currentDir);
+}
+
+function readCoreWorktree(gitDir: string): string | null {
+  let content: string;
+  try {
+    content = fs.readFileSync(path.join(gitDir, 'config'), 'utf8');
+  } catch {
+    return null;
+  }
+  let inCore = false;
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (/^\[.*\]$/.test(line)) {
+      inCore = line.toLowerCase() === '[core]';
+      continue;
+    }
+    if (!inCore) {
+      continue;
+    }
+    const match = /^worktree\s*=\s*(.+?)\s*$/.exec(line);
+    if (match) {
+      let value = match[1].trim();
+      if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+        value = value.slice(1, -1).replace(/\\(\\|")/g, '$1');
+      }
+      return value ? path.resolve(gitDir, value) : null;
+    }
+  }
+  return null;
+}
+
+function samePath(a: string, b: string): boolean {
+  const norm = (p: string): string => path.resolve(p).replace(/[\\/]+$/, '');
+  if (norm(a) === norm(b)) {
+    return true;
+  }
+  try {
+    return fs.realpathSync(a) === fs.realpathSync(b);
+  } catch {
+    return false;
+  }
+}
+
 function resolveConfigPath(gitDir: string): string | null {
   const directConfig = path.join(gitDir, 'config');
   if (isFileSafe(directConfig)) {
@@ -357,12 +458,16 @@ export function runGitWithOptions(
   options: RunGitOptions = {},
 ): Promise<CommandResult> {
   const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
-  const env = options.env ? { ...process.env, ...options.env } : process.env;
+  // Never let git hang on an interactive credential prompt until the timeout:
+  // callers may override via options.env. VS Code's own GIT_ASKPASS (when
+  // inherited) still pops the GUI prompt; without any askpass helper git now
+  // fails fast instead of stalling.
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', ...options.env };
   return new Promise((resolve, reject) => {
     execFile(
       'git',
       ['-C', repoRoot, ...args],
-      { timeout: timeoutMs, env, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 },
+      { timeout: timeoutMs, env, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, signal: options.signal },
       (err, stdout, stderr) => {
         if (!err) {
           resolve({ exitCode: 0, stdout: stdout ?? '', stderr: stderr ?? '' });
@@ -371,6 +476,10 @@ export function runGitWithOptions(
         const execErr = err as ExecFileException;
         if (typeof execErr.code === 'number') {
           resolve({ exitCode: execErr.code, stdout: stdout ?? '', stderr: stderr ?? '' });
+          return;
+        }
+        if (options.signal?.aborted) {
+          reject(new Error(`Cancelled running git -C ${repoRoot} ${args.join(' ')}`));
           return;
         }
         if (execErr.killed) {

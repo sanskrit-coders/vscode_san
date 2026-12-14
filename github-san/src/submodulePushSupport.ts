@@ -8,8 +8,8 @@ import {
 } from './gitHubUrlResolver';
 
 const GIT_QUERY_TIMEOUT_MS = 15_000;
-const GIT_PUSH_TIMEOUT_MS = 180_000;
-const GIT_FETCH_TIMEOUT_MS = 60_000;
+const GIT_PUSH_TIMEOUT_MS = 600_000;
+const GIT_FETCH_TIMEOUT_MS = 600_000;
 const GIT_PULL_TIMEOUT_MS = 120_000;
 const GIT_COMMIT_TIMEOUT_MS = 30_000;
 const HOOK_BEGIN_MARKER = '# >>> github-san submodule auto-push >>>';
@@ -115,11 +115,24 @@ export async function fetchAndIntegrateRemote(
   if (options.isCancelled?.()) {
     throw new Error('Fetch cancelled.');
   }
-  options.onProgress?.(`Fetching ${label}...`);
-  const fetchResult = await runGitWithOptions(repoRoot, ['fetch', remote], {
-    timeoutMs: GIT_FETCH_TIMEOUT_MS,
-    env: options.env,
-  });
+  // Fetch only the tracked branch, never every ref: on giant repositories a
+  // full `git fetch <remote>` can take minutes (negotiating all branches and
+  // tags), while sync only ever needs the upstream tip.
+  const fetchRef = upstreamRef.slice(upstreamRef.indexOf('/') + 1);
+  const fetchArgs =
+    upstreamRef.indexOf('/') > 0 && fetchRef ? ['fetch', remote, fetchRef] : ['fetch', remote];
+  const fetchWatcher = startCancelWatcher(options.isCancelled);
+  let fetchResult;
+  try {
+    options.onProgress?.(`Fetching ${label}...`);
+    fetchResult = await runGitWithOptions(repoRoot, fetchArgs, {
+      timeoutMs: GIT_FETCH_TIMEOUT_MS,
+      env: options.env,
+      signal: fetchWatcher.signal,
+    });
+  } finally {
+    fetchWatcher.stop();
+  }
   if (fetchResult.exitCode !== 0) {
     throw new Error(extractError(fetchResult, `git fetch ${remote} failed`));
   }
@@ -675,7 +688,13 @@ export async function pushPendingSubmodules(
     }
 
     options.onProgress?.(`Pushing submodule ${submodule.relativePath}...`);
-    const pushRes = await executeSubmodulePush(submodule.root, plan, options.env);
+    const pushWatcher = startCancelWatcher(options.isCancelled);
+    let pushRes;
+    try {
+      pushRes = await executeSubmodulePush(submodule.root, plan, options.env, pushWatcher.signal);
+    } finally {
+      pushWatcher.stop();
+    }
     if (pushRes.exitCode === 0) {
       pushedSubmodules.push(submodule.relativePath);
     } else {
@@ -725,7 +744,13 @@ export async function pushSubmodulesAndRepo(
     };
   }
   options.onProgress?.(`Pushing repository ${path.basename(repoRoot)}...`);
-  const parentPush = await runGitPush(repoRoot, ['push'], options.env);
+  const parentWatcher = startCancelWatcher(options.isCancelled);
+  let parentPush;
+  try {
+    parentPush = await runGitPush(repoRoot, ['push'], options.env, parentWatcher.signal);
+  } finally {
+    parentWatcher.stop();
+  }
   if (parentPush.exitCode !== 0) {
     return {
       pushedSubmodules: subResult.pushedSubmodules,
@@ -976,11 +1001,12 @@ function executeSubmodulePush(
   subRoot: string,
   plan: PushPlan,
   env?: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
 ): Promise<CommandResult> {
   if (plan.state === 'NEEDS_PUSH_SET_UPSTREAM' && plan.remoteName && plan.branchName) {
-    return runGitPush(subRoot, ['push', '-u', plan.remoteName, plan.branchName], env);
+    return runGitPush(subRoot, ['push', '-u', plan.remoteName, plan.branchName], env, signal);
   }
-  return runGitPush(subRoot, ['push'], env);
+  return runGitPush(subRoot, ['push'], env, signal);
 }
 
 async function countAheadCommits(
@@ -1057,8 +1083,41 @@ function runGitPush(
   repoRoot: string,
   args: readonly string[],
   env?: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
 ): Promise<CommandResult> {
-  return runGitWithOptions(repoRoot, args, { timeoutMs: GIT_PUSH_TIMEOUT_MS, env });
+  return runGitWithOptions(repoRoot, args, { timeoutMs: GIT_PUSH_TIMEOUT_MS, env, signal });
+}
+
+/**
+ * Polls an `isCancelled` callback and aborts the signal when it fires, so
+ * long network operations (fetch, push) actually stop on cancel instead of
+ * running to their timeout. The timer is unref'd and must be released with
+ * `stop()`; without a callback the signal never aborts.
+ */
+export function startCancelWatcher(isCancelled?: () => boolean): {
+  readonly signal: AbortSignal;
+  readonly stop: () => void;
+} {
+  const controller = new AbortController();
+  if (!isCancelled) {
+    return { signal: controller.signal, stop: () => {} };
+  }
+  const timer = setInterval(() => {
+    try {
+      if (isCancelled()) {
+        controller.abort();
+      }
+    } catch {
+      // A throwing callback must not take down the interval; the next poll retries.
+    }
+  }, 250);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+  return {
+    signal: controller.signal,
+    stop: () => clearInterval(timer),
+  };
 }
 
 function emptyResult(skippedBecauseConfigured: boolean): PushResult {

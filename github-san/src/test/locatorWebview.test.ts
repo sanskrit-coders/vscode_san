@@ -2,7 +2,18 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import test from 'node:test';
-import { deriveDirRows, escapeGlobLiteral, locatorViewHtml, shapeLocatorRows } from '../locatorWebview';
+import {
+  combineExcludePatterns,
+  deriveDirRows,
+  deriveDirRowsForRegex,
+  escapeGlobLiteral,
+  literalChunks,
+  locatorViewHtml,
+  parseRegexQuery,
+  regexProbePatterns,
+  relativeToRoots,
+  shapeLocatorRows,
+} from '../locatorWebview';
 
 test('escapeGlobLiteral neutralizes glob metacharacters', () => {
   assert.equal(escapeGlobLiteral('plain-name.md'), 'plain-name.md');
@@ -55,11 +66,108 @@ test('deriveDirRows deduplicates and falls back outside workspace roots', () => 
   const rows = deriveDirRows(['/elsewhere/docs/x.md', '/elsewhere/docs/y.md'], 'docs', []);
   assert.deepEqual(rows, [{ fsPath: '/elsewhere/docs', label: 'docs/', detail: '/elsewhere', kind: 'dir' }]);
 });
-test('locatorViewHtml renders an inline filter box for files and folders', () => {
+test('parseRegexQuery only accepts slash-delimited patterns with valid flags', () => {
+  assert.deepEqual(parseRegexQuery('/foo/'), { source: 'foo', flags: '' });
+  assert.deepEqual(parseRegexQuery('/foo/i'), { source: 'foo', flags: 'i' });
+  assert.deepEqual(parseRegexQuery('/a/b/c'), null);
+  assert.deepEqual(parseRegexQuery('/tmp/x'), null);
+  assert.deepEqual(parseRegexQuery('plain'), null);
+  assert.deepEqual(parseRegexQuery('/unclosed'), null);
+  assert.deepEqual(parseRegexQuery('//'), null);
+  assert.deepEqual(parseRegexQuery('/a\\/b/'), { source: 'a\\/b', flags: '' });
+});
+
+test('literalChunks splits a regex source into indexable runs', () => {
+  assert.deepEqual(literalChunks('.*vAtsya-varadaH'), ['vAtsya-varadaH']);
+  assert.deepEqual(literalChunks('top\\.md'), ['top.md']);
+  assert.deepEqual(literalChunks('a?b'), ['a', 'b']);
+  assert.deepEqual(literalChunks('(a|bb)'), ['a', 'bb']);
+  assert.deepEqual(literalChunks('content/top'), ['content/top']);
+  assert.deepEqual(literalChunks('[^/]*'), ['/']);
+  assert.deepEqual(literalChunks('.*'), []);
+});
+
+test('regexProbePatterns probes every usable chunk, falling back to a full listing', () => {
+  assert.deepEqual(regexProbePatterns('.*kalpAntaram/.*dharmaH'), [
+    '**/*kalpAntaram/*',
+    '**/kalpAntaram/*/**',
+    '**/*dharmaH*',
+    '**/dharmaH*/**',
+  ]);
+  assert.deepEqual(regexProbePatterns('vAtsya'), ['**/*vAtsya*', '**/vAtsya*/**']);
+  assert.deepEqual(regexProbePatterns('.*'), ['**/*']);
+  assert.deepEqual(regexProbePatterns('(a|bb)'), ['**/*bb*', '**/bb*/**']);
+});
+
+test('relativeToRoots resolves the longest workspace root', () => {
+  assert.equal(relativeToRoots('/ws/AgamaH/content/top.md', ['/ws', '/ws/AgamaH']), 'content/top.md');
+  assert.equal(relativeToRoots('/elsewhere/note.md', ['/ws']), null);
+});
+
+test('deriveDirRowsForRegex matches directory relative paths, shallow-first', () => {
+  const re = new RegExp('AgamaH/content');
+  const rows = deriveDirRowsForRegex(
+    ['/ws/AgamaH/content/top.md', '/ws/AgamaH/content/sub/deep.md', '/ws/other/readme.md'],
+    re,
+    ['/ws'],
+  );
+  assert.deepEqual(rows, [
+    { fsPath: '/ws/AgamaH/content', label: 'content/', detail: 'AgamaH', kind: 'dir' },
+    { fsPath: '/ws/AgamaH/content/sub', label: 'sub/', detail: 'AgamaH/content', kind: 'dir' },
+  ]);
+});
+
+test('combineExcludePatterns merges enabled entries and yields to core defaults when empty', () => {
+  assert.equal(
+    combineExcludePatterns([{ '**/.git': true, '**/node_modules': false, '**/dist': 0 }, { '**/build': true }]),
+    '{**/.git,**/build}',
+  );
+  assert.equal(combineExcludePatterns([{ '**/node_modules': true }]), '**/node_modules');
+  assert.equal(combineExcludePatterns([]), undefined);
+  assert.equal(combineExcludePatterns([{}, { '**/a': false }]), undefined);
+  assert.equal(
+    combineExcludePatterns([{ '**/x': true }, undefined, null, { '**/x': true, '**/y': true }]),
+    '{**/x,**/y}',
+  );
+});
+test('deriveDirRows matches multi-segment queries against relative dir paths', () => {
+  const probed = [
+    '/ws/vishvAsa/mAdhvam/content/_index.md',
+    '/ws/vishvAsa/mAdhvam/content/nibandhaH/x.md',
+    '/ws/vishvAsa/mAdhvam/other/y.md',
+    '/ws/vishvAsa/unrelated/content/z.md',
+  ];
+  const rows = deriveDirRows(probed, 'mAdhvam/content/', ['/ws']);
+  assert.deepEqual(rows, [
+    { fsPath: '/ws/vishvAsa/mAdhvam/content', label: 'content/', detail: 'vishvAsa/mAdhvam', kind: 'dir' },
+    {
+      fsPath: '/ws/vishvAsa/mAdhvam/content/nibandhaH',
+      label: 'nibandhaH/',
+      detail: 'vishvAsa/mAdhvam/content',
+      kind: 'dir',
+    },
+  ]);
+});
+
+test('deriveDirRows keeps single-word queries on precise basename matching', () => {
+  const rows = deriveDirRows(['/ws/a/content/b/deep.md'], 'content', ['/ws']);
+  assert.deepEqual(rows, [{ fsPath: '/ws/a/content', label: 'content/', detail: 'a', kind: 'dir' }]);
+});
+test('deriveDirRowsForRegex ignores the global flag across repeated tests', () => {
+  const re = new RegExp('content', 'g');
+  const rows = deriveDirRowsForRegex(['/ws/a/content/x.md', '/ws/b/content/y.md'], re, ['/ws']);
+  assert.deepEqual(
+    rows.map((r) => r.fsPath),
+    ['/ws/a/content', '/ws/b/content'],
+  );
+});
+
+test('locatorViewHtml renders an inline filter box with a regex toggle', () => {
   const html = locatorViewHtml('nonce123', 'csp-src');
   assert.match(html, /<input id="q"/);
   assert.match(html, /file or folder/);
   assert.match(html, /data-kind/);
+  assert.match(html, /id="rx"/);
 });
 
 function loadPackageJson(): any {

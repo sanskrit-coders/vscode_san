@@ -8,6 +8,7 @@ import {
   pushPendingSubmodules,
   PushResult,
   pushSubmodulesAndRepo,
+  startCancelWatcher,
 } from './submodulePushSupport';
 
 const GIT_QUERY_TIMEOUT_MS = 15_000;
@@ -242,11 +243,17 @@ export async function pushRepoAndSubmodules(
       env: options.env,
     });
     options.onProgress?.(`Pushing ${path.basename(repoRoot)} to ${remoteName}/${state.currentBranch}...`);
-    const pushRes = await runGitWithOptions(
-      repoRoot,
-      ['push', '-u', remoteName, state.currentBranch],
-      { timeoutMs: GIT_PUSH_TIMEOUT_MS, env: options.env },
-    );
+    const pushWatcher = startCancelWatcher(options.isCancelled);
+    let pushRes;
+    try {
+      pushRes = await runGitWithOptions(
+        repoRoot,
+        ['push', '-u', remoteName, state.currentBranch],
+        { timeoutMs: GIT_PUSH_TIMEOUT_MS, env: options.env, signal: pushWatcher.signal },
+      );
+    } finally {
+      pushWatcher.stop();
+    }
     if (pushRes.exitCode !== 0) {
       throw new Error(extractGitError(pushRes.stderr, pushRes.stdout, 'git push failed'));
     }

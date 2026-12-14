@@ -109,7 +109,7 @@ export function flattenRepoTrees(
   return rows;
 }
 
-const SHARED_CSS = `
+export const SHARED_CSS = `
 body { padding: 0 8px 16px; color: var(--vscode-foreground); font-family: var(--vscode-font-family); font-size: 13px; }
 input[type=text], textarea { width: 100%; box-sizing: border-box; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); border-radius: 3px; font-family: inherit; font-size: 13px; padding: 5px 7px; }
 input[type=text]:focus, textarea:focus { outline: none; border-color: var(--vscode-focusBorder); }
@@ -117,6 +117,10 @@ textarea { resize: vertical; min-height: 52px; line-height: 1.4; }
 .row { display: flex; align-items: center; gap: 5px; padding: 2px 4px; border-radius: 4px; cursor: pointer; white-space: nowrap; }
 .row:hover { background: var(--vscode-list-hoverBackground); }
 .row.selected { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
+.row.selected .meta,
+.row.selected .chev,
+.row.selected .inscope,
+.row.selected .ibtn { color: var(--vscode-list-activeSelectionForeground); }
 .row .chev { width: 14px; flex: 0 0 auto; color: var(--vscode-descriptionForeground); }
 .row .lbl { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; }
 .row .meta { flex: 0 0 auto; color: var(--vscode-descriptionForeground); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }

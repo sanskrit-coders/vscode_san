@@ -24,7 +24,7 @@ import {
   sessionTitleFor,
   sessionWebUrl,
 } from './opencodeWebSupport';
-import { RepoScopeController, refreshBuiltInGitRepo } from './repoViews';
+import { RepoScopeController, refreshBuiltInGitRepo, showErrorWithRetry } from './repoViews';
 import { LOCATOR_VIEW_ID, LocatorViewProvider } from './locatorView';
 import {
   CommitFile,
@@ -42,6 +42,7 @@ import {
   parseGithubBaseUrl,
   resolveGithubUrl,
   runGit,
+  toHugoIncludePath,
 } from './gitHubUrlResolver';
 import { computeDetailsFoldingRanges, findAdjacentDetailsTag } from './markdownDetailsFolding';
 import {
@@ -122,6 +123,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand('githubSan.copyPath', async (...args: unknown[]) => {
       await handleCopyPath(args);
+    }),
+    vscode.commands.registerCommand('githubSan.copyHugoPath', async (...args: unknown[]) => {
+      await handleCopyHugoPath(args);
     }),
     vscode.commands.registerCommand('githubSan.openInOpencode', async (...args: unknown[]) => {
       await handleOpenInOpencode(args);
@@ -478,6 +482,21 @@ async function handleCopyPath(args: readonly unknown[]): Promise<void> {
   }
   await vscode.env.clipboard.writeText(targetPath);
   vscode.window.showInformationMessage(`Path copied: ${targetPath}`);
+}
+
+async function handleCopyHugoPath(args: readonly unknown[]): Promise<void> {
+  const editorCtx = getActiveEditorContext();
+  const extracted = extractFilePaths(args, editorCtx);
+  const targetPath = extracted.paths[0];
+  if (!targetPath) {
+    vscode.window.showWarningMessage('Select a local file or folder first.');
+    return;
+  }
+  const repoRoot =
+    resolveTargetRepoRoot([targetPath], getLocalWorkspaceDirs()) ?? findGitLocation(targetPath)?.repoRoot ?? null;
+  const hugoPath = toHugoIncludePath(targetPath, { repoRoot });
+  await vscode.env.clipboard.writeText(hugoPath);
+  vscode.window.showInformationMessage(`Hugo path copied: ${hugoPath}`);
 }
 
 async function handleOpenInOpencode(args: readonly unknown[]): Promise<void> {
@@ -897,6 +916,7 @@ async function handleDiffWithDiffSan(args: readonly unknown[]): Promise<void> {
 async function handleCommitAndPush(
   args: readonly unknown[],
   activeExtensionPushes: Set<string>,
+  presetMessage?: string,
 ): Promise<void> {
   const editorCtx = getActiveEditorContext();
   const extracted = extractFilePaths(args, editorCtx);
@@ -921,7 +941,9 @@ async function handleCommitAndPush(
     state = await inspectRepoCommitState(repoRoot);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    vscode.window.showErrorMessage(`Commit & Push failed: ${message}`);
+    await showErrorWithRetry(`Commit & Push failed: ${message}`, () =>
+      void handleCommitAndPush(args, activeExtensionPushes),
+    );
     return;
   }
 
@@ -930,8 +952,8 @@ async function handleCommitAndPush(
     return;
   }
 
-  let commitMessage: string | undefined;
-  if (state.hasChanges) {
+  let commitMessage: string | undefined = presetMessage;
+  if (state.hasChanges && commitMessage === undefined) {
     const repoName = path.basename(repoRoot);
     commitMessage = await vscode.window.showInputBox({
       title: `Commit & Push (${repoName})`,
@@ -977,7 +999,9 @@ async function handleCommitAndPush(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (!message.toLowerCase().includes('cancelled')) {
-      vscode.window.showErrorMessage(`Commit & Push failed: ${message}`);
+      await showErrorWithRetry(`Commit & Push failed: ${message}`, () =>
+        void handleCommitAndPush(args, activeExtensionPushes, commitMessage),
+      );
     }
   } finally {
     setTimeout(() => activeExtensionPushes.delete(repoRoot), 5000);
@@ -1012,7 +1036,9 @@ async function handlePushWithSubmodules(
     );
 
     if (hasFailures(result)) {
-      vscode.window.showErrorMessage(`Push Submodules & Repository failed: ${formatFailureSummary(result)}`);
+      await showErrorWithRetry(`Push Submodules & Repository failed: ${formatFailureSummary(result)}`, () =>
+        void handlePushWithSubmodules(args, activeExtensionPushes),
+      );
       return;
     }
 
@@ -1024,7 +1050,9 @@ async function handlePushWithSubmodules(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (!message.toLowerCase().includes('cancelled')) {
-      vscode.window.showErrorMessage(`Push Submodules & Repository failed: ${message}`);
+      await showErrorWithRetry(`Push Submodules & Repository failed: ${message}`, () =>
+        void handlePushWithSubmodules(args, activeExtensionPushes),
+      );
     }
   } finally {
     setTimeout(() => activeExtensionPushes.delete(repoRoot), 5000);

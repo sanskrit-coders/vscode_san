@@ -2,7 +2,7 @@
   "name": "github-san",
   "displayName": "Github-san tools",
   "description": "Open files and folders inside Git submodules, worktrees, and multi-root repositories on GitHub, auto-push ahead Git submodules silently when push.recurseSubmodules is unset (or enable global push.recurseSubmodules=on-demand and pre-push hook), and launch Sanskrit-aware diffs with diff_san (pip install local-diff-san; see https://github.com/sanskrit-coders/diff_san/blob/master/local_diff/README.md).",
-  "version": "1.15.0",
+  "version": "1.19.0",
   "publisher": "sanskrit-coders",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -57,6 +57,12 @@
       {
         "command": "githubSan.copyPath",
         "title": "Copy Path",
+        "category": "Github-san",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "githubSan.copyHugoPath",
+        "title": "Copy Hugo Path",
         "category": "Github-san",
         "icon": "$(copy)"
       },
@@ -277,6 +283,11 @@
     },
     "keybindings": [
       {
+        "command": "githubSan.copyHugoPath",
+        "key": "ctrl+shift+c",
+        "when": "!terminalFocus"
+      },
+      {
         "command": "githubSan.historyNextHunk",
         "key": "F1",
         "when": "isInDiffEditor && resourceDirname =~ /github-san-history-/"
@@ -330,6 +341,11 @@
           "command": "githubSan.copyUrl",
           "when": "resourceScheme == file",
           "group": "6_copypath@91"
+        },
+        {
+          "command": "githubSan.copyHugoPath",
+          "when": "resourceScheme == file",
+          "group": "6_copypath@92"
         }
       ],
       "editor/context": [
@@ -364,14 +380,19 @@
           "group": "z_github_san@4"
         },
         {
-          "command": "githubSan.showFileHistory",
+          "command": "githubSan.copyHugoPath",
           "when": "editorTextFocus && resourceScheme == file",
           "group": "z_github_san@5"
         },
         {
-          "command": "githubSan.openInOpencode",
+          "command": "githubSan.showFileHistory",
           "when": "editorTextFocus && resourceScheme == file",
           "group": "z_github_san@6"
+        },
+        {
+          "command": "githubSan.openInOpencode",
+          "when": "editorTextFocus && resourceScheme == file",
+          "group": "z_github_san@7"
         }
       ],
       "editor/title/context": [
@@ -406,14 +427,19 @@
           "group": "7_github_san@4"
         },
         {
-          "command": "githubSan.showFileHistory",
+          "command": "githubSan.copyHugoPath",
           "when": "resourceScheme == file",
           "group": "7_github_san@5"
         },
         {
-          "command": "githubSan.openInOpencode",
+          "command": "githubSan.showFileHistory",
           "when": "resourceScheme == file",
           "group": "7_github_san@6"
+        },
+        {
+          "command": "githubSan.openInOpencode",
+          "when": "resourceScheme == file",
+          "group": "7_github_san@7"
         }
       ],
       "scm/resourceState/context": [
@@ -600,7 +626,7 @@
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile",
     "test": "node --test out/test/*.test.js",
-    "package": "npm run compile && mkdir -p build && npx --yes @vscode/vsce@2.28.0 package --no-dependencies -o build/github-san-1.15.0.vsix"
+    "package": "npm run compile && mkdir -p build && npx --yes @vscode/vsce@2.28.0 package --no-dependencies -o build/github-san-1.19.0.vsix"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

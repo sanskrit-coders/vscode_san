@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildRepoTree } from '../repoStatusSupport';
-import { escapeHtml, flattenRepoTrees, repoTooltipText } from '../repoWebview';
+import { escapeHtml, flattenRepoTrees, repoTooltipText, SHARED_CSS } from '../repoWebview';
+
+test('selected rows keep every label readable', () => {
+  for (const selector of ['.row.selected .meta', '.row.selected .chev', '.row.selected .inscope', '.row.selected .ibtn']) {
+    assert.ok(SHARED_CSS.includes(selector), `expected a ${selector} contrast override`);
+  }
+  assert.ok(
+    SHARED_CSS.includes('color: var(--vscode-list-activeSelectionForeground)'),
+    'expected selected text to use the active-selection foreground',
+  );
+});
 
 test('escapeHtml neutralizes markup', () => {
   assert.equal(escapeHtml('<a href="x">a&b</a>'), '&lt;a href=&quot;x&quot;&gt;a&amp;b&lt;/a&gt;');

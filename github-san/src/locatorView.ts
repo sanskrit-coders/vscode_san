@@ -1,9 +1,33 @@
 import * as vscode from 'vscode';
-import { deriveDirRows, escapeGlobLiteral, locatorViewHtml, shapeLocatorRows } from './locatorWebview';
+import {
+  combineExcludePatterns,
+  deriveDirRows,
+  deriveDirRowsForRegex,
+  escapeGlobLiteral,
+  locatorViewHtml,
+  parseRegexQuery,
+  regexProbePatterns,
+  relativeToRoots,
+  shapeLocatorRows,
+  toSlashes,
+} from './locatorWebview';
+import type { LocatorRow } from './locatorWebview';
 
 export const LOCATOR_VIEW_ID = 'githubSan.locatorView';
 const MAX_RESULTS = 200;
 const DEBOUNCE_MS = 250;
+const PREFILTER_CAP = 2000;
+
+/**
+ * Union of the effective `files.exclude` and `search.exclude` settings, so
+ * Locate skips exactly what VS Code hides from file lists and search.
+ * (`findFiles` with no explicit exclude only honors `files.exclude`.)
+ */
+function locateExcludePattern(): string | undefined {
+  const filesExclude = vscode.workspace.getConfiguration('files').get<Record<string, unknown>>('exclude');
+  const searchExclude = vscode.workspace.getConfiguration('search').get<Record<string, unknown>>('exclude');
+  return combineExcludePatterns([filesExclude, searchExclude]);
+}
 
 function makeNonce(): string {
   return `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
@@ -28,12 +52,14 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
     view.webview.options = { enableScripts: true };
     view.webview.html = locatorViewHtml(makeNonce(), view.webview.cspSource);
     view.webview.onDidReceiveMessage(
-      (message: { cmd?: string; value?: unknown; fsPath?: unknown; kind?: unknown; first?: unknown }) => {
+      (
+        message: { cmd?: string; value?: unknown; regex?: unknown; fsPath?: unknown; kind?: unknown; first?: unknown },
+      ) => {
         if (!message) {
           return;
         }
         if (message.cmd === 'search') {
-          this.onSearch(String(message.value ?? ''));
+          this.onSearch(String(message.value ?? ''), message.regex === true);
         } else if (message.cmd === 'open' && typeof message.fsPath === 'string') {
           const kind = message.kind === 'dir' ? 'dir' : 'file';
           void this.openEntry(message.fsPath, kind, message.first === true);
@@ -52,7 +78,7 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
     void this.view?.webview.postMessage(message);
   }
 
-  private onSearch(rawValue: string): void {
+  private onSearch(rawValue: string, regexMode: boolean): void {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
@@ -63,24 +89,30 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
       this.post({ cmd: 'data', rows: [] });
       return;
     }
+    const slash = parseRegexQuery(rawValue.trim());
     const mySeq = ++this.seq;
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      void this.runSearch(mySeq, query);
+      if (slash || regexMode) {
+        void this.runRegexSearch(mySeq, slash ?? { source: query, flags: '' });
+      } else {
+        void this.runLiteralSearch(mySeq, query);
+      }
     }, DEBOUNCE_MS);
   }
 
-  private async runSearch(seq: number, query: string): Promise<void> {
+  private async runLiteralSearch(seq: number, query: string): Promise<void> {
     const cts = new vscode.CancellationTokenSource();
     this.pendingSearch = cts;
+    const exclude = locateExcludePattern();
     try {
       const literal = escapeGlobLiteral(query);
       // `findFiles` only returns files, so folders need a second probe for
       // files *under* matching directories, from which the distinct ancestor
       // directories named like the query are derived.
       const [fileUris, dirProbeUris] = await Promise.all([
-        vscode.workspace.findFiles(`**/*${literal}*`, undefined, MAX_RESULTS, cts.token),
-        vscode.workspace.findFiles(`**/${literal}*/**`, undefined, MAX_RESULTS, cts.token),
+        vscode.workspace.findFiles(`**/*${literal}*`, exclude, MAX_RESULTS, cts.token),
+        vscode.workspace.findFiles(`**/${literal}*/**`, exclude, MAX_RESULTS, cts.token),
       ]);
       if (seq !== this.seq || cts.token.isCancellationRequested) {
         return;
@@ -89,7 +121,7 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
       const seenFiles = new Set(fileUris.map((uri) => uri.fsPath));
       const extraFiles = dirProbeUris.filter((uri) => !seenFiles.has(uri.fsPath));
       const dirRows = deriveDirRows(
-        dirProbeUris.map((uri) => uri.fsPath),
+        [...dirProbeUris, ...fileUris].map((uri) => uri.fsPath),
         query,
         roots,
       );
@@ -104,12 +136,15 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
         ),
       ];
       const rows = [...dirRows, ...fileRows].slice(0, MAX_RESULTS);
+      const looksRegex = /[*?[\]()|+^$\\]/.test(query);
       this.post({
         cmd: 'data',
         rows,
         hint:
           rows.length === 0
-            ? `No files or folders match "${query}".`
+            ? looksRegex
+              ? `No files or folders match "${query}". Tip: enable the .* toggle or wrap in /…/ to search as a regular expression.`
+              : `No files or folders match "${query}".`
             : fileUris.length >= MAX_RESULTS || dirProbeUris.length >= MAX_RESULTS
               ? `Showing the first ${MAX_RESULTS} matches — keep typing to narrow down.`
               : undefined,
@@ -117,6 +152,92 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
     } catch {
       if (seq === this.seq) {
         this.post({ cmd: 'data', rows: [], hint: `Search failed for "${query}".` });
+      }
+    } finally {
+      if (this.pendingSearch === cts) {
+        this.pendingSearch = undefined;
+      }
+      cts.dispose();
+    }
+  }
+
+  /**
+   * Regex matching cannot be expressed as a glob, so enumerate a bounded file
+   * listing once and filter workspace-relative paths in memory. Recall is
+   * bounded by the listing cap (surfaced via the truncated hint); the same
+   * listing doubles as the directory probe.
+   */
+  private async runRegexSearch(seq: number, parsed: { source: string; flags: string }): Promise<void> {
+    let re: RegExp;
+    try {
+      re = new RegExp(parsed.source, parsed.flags.replace(/g/g, ''));
+    } catch {
+      if (seq === this.seq) {
+        this.post({ cmd: 'data', rows: [], hint: `Invalid regular expression /${parsed.source}/${parsed.flags}.` });
+      }
+      return;
+    }
+    const cts = new vscode.CancellationTokenSource();
+    this.pendingSearch = cts;
+    const exclude = locateExcludePattern();
+    try {
+      // Indexed probes per literal chunk (a file-name probe plus a
+      // directory-contents probe each); matches are still decided by the
+      // regex itself afterwards. Probing every chunk instead of only the
+      // longest keeps multi-segment patterns recall-safe: each match only
+      // needs to contain one probed chunk to be found.
+      // Caveat: patterns whose every usable literal is optional
+      // (alternations, quantified groups) can miss matches that omit them —
+      // the truncation hint covers the bounded-recall cases.
+      const patterns = regexProbePatterns(parsed.source);
+      const probedLists = await Promise.all(
+        patterns.map((pattern) => vscode.workspace.findFiles(pattern, exclude, PREFILTER_CAP, cts.token)),
+      );
+      const seen = new Set<string>();
+      const probed: vscode.Uri[] = [];
+      let capped = false;
+      for (const list of probedLists) {
+        if (list.length >= PREFILTER_CAP) {
+          capped = true;
+        }
+        for (const uri of list) {
+          if (!seen.has(uri.fsPath)) {
+            seen.add(uri.fsPath);
+            probed.push(uri);
+          }
+        }
+      }
+      if (seq !== this.seq || cts.token.isCancellationRequested) {
+        return;
+      }
+      const roots = (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath);
+      const matches: string[] = [];
+      for (const uri of probed) {
+        re.lastIndex = 0;
+        if (re.test(relativeToRoots(uri.fsPath, roots) ?? toSlashes(uri.fsPath))) {
+          matches.push(uri.fsPath);
+        }
+      }
+      const dirRows = deriveDirRowsForRegex(
+        probed.map((uri) => uri.fsPath),
+        re,
+        roots,
+      );
+      const fileRows = shapeLocatorRows(matches, roots);
+      const rows: LocatorRow[] = [...dirRows, ...fileRows].slice(0, MAX_RESULTS);
+      this.post({
+        cmd: 'data',
+        rows,
+        hint:
+          rows.length === 0
+            ? `No files or folders match /${parsed.source}/${parsed.flags}.`
+            : capped
+              ? `Showing the first ${MAX_RESULTS} matches — keep typing to narrow down.`
+              : undefined,
+      });
+    } catch {
+      if (seq === this.seq) {
+        this.post({ cmd: 'data', rows: [], hint: `Search failed for /${parsed.source}/${parsed.flags}.` });
       }
     } finally {
       if (this.pendingSearch === cts) {

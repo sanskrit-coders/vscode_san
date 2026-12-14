@@ -122,6 +122,18 @@ function depthOf(fsPath: string): number {
   return fsPath.split(path.sep).length;
 }
 
+/**
+ * Shows a failure message with a Retry button; choosing it re-runs the
+ * failed action. Callers must handle their own errors so the fire-and-forget
+ * retry cannot produce unhandled rejections.
+ */
+export async function showErrorWithRetry(message: string, retry: () => void): Promise<void> {
+  const pick = await vscode.window.showErrorMessage(message, 'Retry');
+  if (pick === 'Retry') {
+    retry();
+  }
+}
+
 interface BuiltInGitApiLike {
   getRepository?(uri: vscode.Uri): unknown;
 }
@@ -648,7 +660,9 @@ export class RepoScopeController implements vscode.Disposable {
       (err) => {
         const detail = err instanceof Error ? err.message : String(err);
         if (!/cancelled/i.test(detail)) {
-          vscode.window.showErrorMessage(`Commit${push ? ' & Push' : ''} failed: ${detail}`);
+          void showErrorWithRetry(`Commit${push ? ' & Push' : ''} failed: ${detail}`, () =>
+            void this.commitScope(push),
+          );
         }
       },
     );
@@ -659,10 +673,11 @@ export class RepoScopeController implements vscode.Disposable {
     if (pushed.length > 0) {
       summary.push(`pushed ${pushed.length}`);
     }
-    const failures = [...commitFailed, ...pushFailed];
+    const failures = [...commitFailed, ...pushFailed].filter((f) => !/cancelled/i.test(f));
     if (failures.length > 0) {
-      vscode.window.showErrorMessage(
+      await showErrorWithRetry(
         `Commit${push ? ' & Push' : ''} finished with ${failures.length} failure(s): ${failures.slice(0, 3).join('; ')}${failures.length > 3 ? '…' : ''}`,
+        () => void this.commitScope(push),
       );
     } else if (summary.length > 0) {
       vscode.window.showInformationMessage(`Done: ${summary.join(', ')} (${ordered.length} repo(s) in scope).`);
@@ -698,7 +713,7 @@ export class RepoScopeController implements vscode.Disposable {
       vscode.window.showInformationMessage(`Pulled ${name}.`);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      vscode.window.showErrorMessage(`Pull failed in ${name}: ${detail}`);
+      await showErrorWithRetry(`Pull failed in ${name}: ${detail}`, () => void this.pullRepo(repoRoot));
     }
     await this.refreshStatuses();
     await refreshBuiltInGitRepo(repoRoot);
@@ -735,7 +750,7 @@ export class RepoScopeController implements vscode.Disposable {
       vscode.window.showInformationMessage(`Synced ${name}.`);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      vscode.window.showErrorMessage(`Sync failed in ${name}: ${detail}`);
+      await showErrorWithRetry(`Sync failed in ${name}: ${detail}`, () => void this.syncRepo(repoRoot));
     }
     await this.refreshStatuses();
     await refreshBuiltInGitRepo(repoRoot);

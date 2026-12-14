@@ -10,6 +10,7 @@ import {
   parseGithubBaseUrl,
   readRemoteUrlsFromConfig,
   resolveGithubUrl,
+  toHugoIncludePath,
 } from '../gitHubUrlResolver';
 
 test('parseGithubBaseUrl handles standard and SCP remotes', () => {
@@ -117,6 +118,26 @@ test('resolveGithubUrl resolves files, directories, and line anchors inside repo
   }
 });
 
+test('toHugoIncludePath renders js_include urls for content and static trees', () => {
+  const base = '/home/vvasuki/gitland/vishvAsa/rAmAnujIyam';
+  assert.equal(
+    toHugoIncludePath(`${base}/content/tattvam/venkaTa-nAtha-shAkhA/vishvAsaH/prameyAH/jIvAnAM_sheShatvam.md`),
+    '/rAmAnujIyam/content/tattvam/venkaTa-nAtha-shAkhA/vishvAsaH/prameyAH/jIvAnAM_sheShatvam',
+  );
+  assert.equal(
+    toHugoIncludePath(`${base}/static/tattvam/venkaTa-nAtha-shAkhA/vishvAsaH/prameyAH/jIvAnAM_sheShatvam.md`),
+    '/rAmAnujIyam/static/tattvam/venkaTa-nAtha-shAkhA/vishvAsaH/prameyAH/jIvAnAM_sheShatvam.md',
+  );
+  assert.equal(toHugoIncludePath(`${base}/content/tattvam/_index.md`), '/rAmAnujIyam/content/tattvam');
+  assert.equal(toHugoIncludePath(`${base}/content/tattvam`), '/rAmAnujIyam/content/tattvam');
+  assert.equal(toHugoIncludePath(`${base}/content/img/logo.png`), '/rAmAnujIyam/content/img/logo.png');
+  assert.equal(toHugoIncludePath(`${base}/config.toml`), '/rAmAnujIyam/config.toml');
+  assert.equal(
+    toHugoIncludePath('/somewhere/myrepo/content/a/b.md', { repoRoot: '/somewhere/myrepo' }),
+    '/myrepo/content/a/b',
+  );
+});
+
 test('readRemoteUrlsFromConfig resolves worktree commondir configs', () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-ghsan-wt-'));
   try {
@@ -132,6 +153,64 @@ test('readRemoteUrlsFromConfig resolves worktree commondir configs', () => {
 
     const remotes = readRemoteUrlsFromConfig(wtGitDir);
     assert.equal(remotes.get('upstream'), 'git@github.com:sanskrit-coders/vscode_san.git');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('findGitLocation skips stale gitdir pointers whose worktree lies elsewhere', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-ghsan-stray-'));
+  try {
+    // Genuine superproject root with a real .git directory.
+    const superDir = path.join(tempRoot, 'super');
+    fs.mkdirSync(path.join(superDir, '.git'), { recursive: true });
+    // Genuine nested repo whose gitdir claims it as worktree (submodule-style).
+    const realDir = path.join(superDir, 'real');
+    const realGitDir = path.join(superDir, '.git', 'modules', 'real');
+    fs.mkdirSync(realGitDir, { recursive: true });
+    fs.mkdirSync(realDir, { recursive: true });
+    fs.writeFileSync(path.join(realDir, '.git'), 'gitdir: ../.git/modules/real\n', 'utf8');
+    fs.writeFileSync(
+      path.join(realGitDir, 'config'),
+      `[core]\n\trepositoryformatversion = 0\n\tworktree = ${realDir}\n`,
+      'utf8',
+    );
+    // Stale pointer (build-output style): points at real's gitdir, which does
+    // not claim it as worktree.
+    const strayDir = path.join(superDir, 'build_github');
+    fs.mkdirSync(strayDir, { recursive: true });
+    fs.writeFileSync(path.join(strayDir, '.git'), 'gitdir: ../.git/modules/real\n', 'utf8');
+    fs.writeFileSync(path.join(strayDir, 'index.html'), '<html></html>', 'utf8');
+
+    const genuine = findGitLocation(path.join(realDir, 'a.md'));
+    assert.ok(genuine);
+    assert.equal(genuine.repoRoot, realDir);
+
+    const stray = findGitLocation(path.join(strayDir, 'index.html'));
+    assert.ok(stray);
+    assert.notEqual(stray.repoRoot, strayDir);
+    assert.equal(stray.repoRoot, superDir);
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('findGitLocation keeps dirs whose gitdir carries no worktree claim', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-ghsan-wtclaim-'));
+  try {
+    // Linked-worktree style: gitdir with commondir but no core.worktree.
+    const mainGitDir = path.join(tempRoot, 'main.git');
+    const wtGitDir = path.join(mainGitDir, 'worktrees', 'wt1');
+    fs.mkdirSync(wtGitDir, { recursive: true });
+    fs.writeFileSync(path.join(wtGitDir, 'commondir'), '../..\n', 'utf8');
+    fs.writeFileSync(path.join(wtGitDir, 'config'), '[core]\n\tbare = false\n', 'utf8');
+    const wtDir = path.join(tempRoot, 'wt1');
+    fs.mkdirSync(wtDir, { recursive: true });
+    fs.writeFileSync(path.join(wtDir, '.git'), `gitdir: ${wtGitDir}\n`, 'utf8');
+
+    const loc = findGitLocation(path.join(wtDir, 'a.md'));
+    assert.ok(loc);
+    assert.equal(loc.repoRoot, wtDir);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }

@@ -19,7 +19,7 @@ export function escapeGlobLiteral(value: string): string {
   return value.replace(/([\\*?\[\]{},!+@()|])/g, '\\$&');
 }
 
-function toSlashes(fsPath: string): string {
+export function toSlashes(fsPath: string): string {
   return fsPath.replace(/\\/g, '/');
 }
 
@@ -36,7 +36,7 @@ function longestRoot(fsPath: string, roots: readonly string[]): string {
 }
 
 /** Workspace-relative path, or null when outside every workspace root. */
-function relativeToRoots(fsPath: string, workspaceRoots: readonly string[]): string | null {
+export function relativeToRoots(fsPath: string, workspaceRoots: readonly string[]): string | null {
   const best = longestRoot(fsPath, workspaceRoots);
   if (!best) {
     return null;
@@ -79,27 +79,201 @@ export function deriveDirRows(
   query: string,
   workspaceRoots: readonly string[],
 ): LocatorRow[] {
-  const needle = query.toLowerCase();
+  const needle = query.toLowerCase().replace(/\/+$/, '').replace(/\\/g, '/');
+  // A multi-segment query is a path: match it against the directory's
+  // relative path, since no single segment can contain it. Single words keep
+  // precise basename matching (no subtree noise).
+  const pathMode = needle.includes('/');
   const seen = new Set<string>();
   const rows: Array<LocatorRow & { depth: number }> = [];
   for (const raw of probedFilePaths) {
-    const sep = raw.includes('\\') ? '\\' : '/';
-    const parts = raw.split(/[\\/]/);
-    for (let end = parts.length - 1; end >= 2; end--) {
-      const base = parts[end - 1];
-      if (!base || !base.toLowerCase().includes(needle)) {
-        continue;
-      }
-      const dirPath = parts.slice(0, end).join(sep) || sep;
+    for (const { dirPath, base, depth } of ancestorDirs(raw)) {
       if (seen.has(dirPath)) {
         continue;
       }
+      let hit: boolean;
+      if (pathMode) {
+        const rel = relativeToRoots(dirPath, workspaceRoots);
+        hit = (rel ?? toSlashes(dirPath)).toLowerCase().includes(needle);
+      } else {
+        hit = base.toLowerCase().includes(needle);
+      }
+      if (!hit) {
+        continue;
+      }
       seen.add(dirPath);
-      const rel = relativeToRoots(dirPath, workspaceRoots);
-      const detail = rel === null ? toSlashes(dirPath).split('/').slice(0, -1).join('/') || '.' : parentDetail(rel);
-      rows.push({ fsPath: dirPath, label: base + '/', detail, kind: 'dir', depth: end });
+      rows.push({ fsPath: dirPath, label: base + '/', detail: dirDetail(dirPath, workspaceRoots), kind: 'dir', depth });
     }
   }
+  return sortDirRows(rows);
+}
+
+/**
+ * Directory counterpart of regex file matching: keeps ancestor directories
+ * (of every probed file) whose workspace-relative path matches. The global
+ * flag is ignored so repeated tests stay stateless.
+ */
+export function deriveDirRowsForRegex(
+  probedFilePaths: readonly string[],
+  re: RegExp,
+  workspaceRoots: readonly string[],
+): LocatorRow[] {
+  const seen = new Set<string>();
+  const rows: Array<LocatorRow & { depth: number }> = [];
+  for (const raw of probedFilePaths) {
+    for (const { dirPath, base, depth } of ancestorDirs(raw)) {
+      if (seen.has(dirPath)) {
+        continue;
+      }
+      const rel = relativeToRoots(dirPath, workspaceRoots);
+      re.lastIndex = 0;
+      if (!re.test(rel ?? toSlashes(dirPath))) {
+        continue;
+      }
+      seen.add(dirPath);
+      rows.push({ fsPath: dirPath, label: base + '/', detail: dirDetail(dirPath, workspaceRoots), kind: 'dir', depth });
+    }
+  }
+  return sortDirRows(rows);
+}
+
+export interface RegexQuery {
+  readonly source: string;
+  readonly flags: string;
+}
+
+/**
+ * Combines VS Code `files.exclude` / `search.exclude` objects into a single
+ * `findFiles` exclude glob. Only entries explicitly set to `true` qualify;
+ * `false` and conditional `{when}` entries are left out (the latter need
+ * per-file context clauses the search box cannot evaluate). Returns
+ * `undefined` when nothing is enabled so core defaults keep applying.
+ */
+export function combineExcludePatterns(
+  excludeObjects: ReadonlyArray<Record<string, unknown> | undefined | null>,
+): string | undefined {
+  const patterns: string[] = [];
+  const seen = new Set<string>();
+  for (const obj of excludeObjects) {
+    if (!obj || typeof obj !== 'object') {
+      continue;
+    }
+    for (const [pattern, value] of Object.entries(obj)) {
+      const trimmed = pattern.trim();
+      if (value === true && trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        patterns.push(trimmed);
+      }
+    }
+  }
+  if (patterns.length === 0) {
+    return undefined;
+  }
+  if (patterns.length === 1) {
+    return patterns[0];
+  }
+  return `{${patterns.join(',')}}`;
+}const SLASH_REGEX = /^\/(.*)\/([a-z]*)$/;
+const VALID_REGEX_FLAGS = /^[dgimsuvy]*$/;
+
+/**
+ * Parses slash-delimited inline regex syntax (`/pattern/` or `/pattern/flags`).
+ * Returns null for plain text (including path-like input such as `/tmp/x`,
+ * whose trailing part is not a valid flag sequence).
+ */
+export function parseRegexQuery(value: string): RegexQuery | null {
+  const m = SLASH_REGEX.exec(value);
+  if (!m || !m[1] || !VALID_REGEX_FLAGS.test(m[2])) {
+    return null;
+  }
+  return { source: m[1], flags: m[2] };
+}
+
+/**
+ * All literal runs in a regex source, in order: backslash escapes collapse to
+ * the escaped character, metacharacters break the run, anything else
+ * (including path separators) extends it.
+ */
+export function literalChunks(source: string): string[] {
+  const chunks: string[] = [];
+  let cur = '';
+  const flush = (): void => {
+    if (cur) {
+      chunks.push(cur);
+      cur = '';
+    }
+  };
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '\\' && i + 1 < source.length) {
+      cur += source[i + 1];
+      i++;
+      continue;
+    }
+    if ('.*+?^${}()|[]'.includes(ch)) {
+      flush();
+      continue;
+    }
+    cur += ch;
+  }
+  flush();
+  return chunks;
+}
+
+/**
+ * Indexed glob probes for a regex source: a file-name probe plus a
+ * directory-contents probe per usable literal chunk (2+ chars, deduplicated),
+ * falling back to a whole-workspace listing when there is nothing indexable.
+ * Matches are still decided by the regex itself afterwards; every probe is
+ * only a recall-bounded candidate source.
+ */
+export function regexProbePatterns(source: string): string[] {
+  const seen = new Set<string>();
+  const chunks: string[] = [];
+  for (const chunk of literalChunks(source)) {
+    if (chunk.length >= 2 && !seen.has(chunk)) {
+      seen.add(chunk);
+      chunks.push(chunk);
+    }
+  }
+  if (chunks.length === 0) {
+    return ['**/*'];
+  }
+  const patterns: string[] = [];
+  for (const chunk of chunks) {
+    const literal = escapeGlobLiteral(chunk);
+    patterns.push(`**/*${literal}*`, `**/${literal}*/**`);
+  }
+  return patterns;
+}
+
+interface AncestorDir {
+  readonly dirPath: string;
+  readonly base: string;
+  readonly depth: number;
+}
+
+/** Innermost-first ancestor directories of a file path, separator-preserving. */
+function ancestorDirs(raw: string): AncestorDir[] {
+  const sep = raw.includes('\\') ? '\\' : '/';
+  const parts = raw.split(/[\\/]/);
+  const out: AncestorDir[] = [];
+  for (let end = parts.length - 1; end >= 2; end--) {
+    const base = parts[end - 1];
+    if (!base) {
+      continue;
+    }
+    out.push({ dirPath: parts.slice(0, end).join(sep) || sep, base, depth: end });
+  }
+  return out;
+}
+
+function dirDetail(dirPath: string, workspaceRoots: readonly string[]): string {
+  const rel = relativeToRoots(dirPath, workspaceRoots);
+  return rel === null ? toSlashes(dirPath).split('/').slice(0, -1).join('/') || '.' : parentDetail(rel);
+}
+
+function sortDirRows(rows: Array<LocatorRow & { depth: number }>): LocatorRow[] {
   rows.sort((a, b) => (a.depth - b.depth) || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
   return rows.map(({ fsPath, label, detail, kind }) => ({ fsPath, label, detail, kind }));
 }
@@ -114,8 +288,12 @@ function escapeHtml(text: string): string {
 
 const LOCATOR_CSS = [
   'body { padding: 0 8px 8px 8px; }',
-  '#q { width: 100%; box-sizing: border-box; margin-top: 8px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px; padding: 4px 6px; font-size: 13px; }',
+  '#bar { display: flex; gap: 4px; margin-top: 8px; align-items: center; }',
+  '#q { flex: 1 1 auto; min-width: 0; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px; padding: 4px 6px; font-size: 13px; }',
   '#q:focus { outline: 1px solid var(--vscode-focusBorder); }',
+  '#rx { flex: 0 0 auto; background: transparent; color: var(--vscode-descriptionForeground); border: 1px solid transparent; border-radius: 2px; padding: 3px 7px; font-size: 12px; cursor: pointer; }',
+  '#rx:hover { background: var(--vscode-toolbar-hoverBackground); }',
+  '#rx.on { color: var(--vscode-input-foreground); border-color: var(--vscode-focusBorder); background: var(--vscode-toolbar-hoverBackground); }',
   '#hint { color: var(--vscode-descriptionForeground); font-size: 12px; padding: 8px 2px; }',
   '.row { display: flex; gap: 6px; align-items: baseline; padding: 2px 4px; border-radius: 3px; cursor: pointer; }',
   '.row:hover { background: var(--vscode-list-hoverBackground); }',
@@ -138,7 +316,8 @@ const RUN_CMD = 'function runCmd(c,a){vscode.postMessage({cmd:"runCommand",comma
 
 export function locatorViewHtml(nonce: string, cspSource: string): string {
   const body =
-    '<input id="q" type="text" placeholder="Type to locate a file or folder — Enter jumps to the first match" autocomplete="off" spellcheck="false">' +
+    '<div id="bar"><input id="q" type="text" placeholder="Type to locate — /re/flags for regex, Enter jumps to first match" autocomplete="off" spellcheck="false">' +
+    '<button id="rx" title="Use regular expression">.*</button></div>' +
     '<div id="rows"></div>';
   const script =
     'const vscode=acquireVsCodeApi();' +
@@ -146,13 +325,17 @@ export function locatorViewHtml(nonce: string, cspSource: string): string {
     'function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}' +
     'function render(hint){' +
     'const box=document.getElementById("rows");' +
-    'if(!ROWS.length){box.innerHTML="<div id=\\"hint\\">"+esc(hint||"Type to locate a file or folder — Enter jumps to the first match, clicking a file opens a preview.")+"</div>";return;}' +
+    'if(!ROWS.length){box.innerHTML="<div id=\\"hint\\">"+esc(hint||"Type to locate a file or folder — Enter jumps to the first match, clicking a file opens a preview. Use /pattern/ or /pattern/flags for regex.")+"</div>";return;}' +
     'let h="";' +
     'for(const r of ROWS){const dir=r.kind==="dir";h+="<div class=\\"row file"+(dir?" dir":"")+"\\" data-fs=\\""+esc(r.fsPath)+"\\" data-kind=\\""+esc(r.kind||"file")+"\\" title=\\""+esc((dir?"Folder ":"")+r.fsPath)+"\\"><span class=\\"lbl\\">"+esc(r.label)+"</span><span class=\\"meta\\">"+esc(r.detail)+"</span></div>";}' +
     'box.innerHTML=h;}' +
     'render();' +
     'const q=document.getElementById("q");' +
-    'q.addEventListener("input",()=>{vscode.postMessage({cmd:"search",value:q.value});});' +
+    'const rx=document.getElementById("rx");' +
+    'let ISRE=false;' +
+    'function sendSearch(){vscode.postMessage({cmd:"search",value:q.value,regex:ISRE});}' +
+    'q.addEventListener("input",sendSearch);' +
+    'rx.addEventListener("click",()=>{ISRE=!ISRE;rx.classList.toggle("on",ISRE);sendSearch();q.focus();});' +
     'q.addEventListener("keydown",ev=>' +
     '{if(ev.key==="Enter"){const first=ROWS[0];if(first){vscode.postMessage({cmd:"open",fsPath:first.fsPath,kind:first.kind||"file",first:true});}}' +
     'else if(ev.key==="Escape"){q.value="";vscode.postMessage({cmd:"search",value:""});}});' +
