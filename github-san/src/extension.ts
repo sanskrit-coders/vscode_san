@@ -8,6 +8,7 @@ import {
   toLineRange,
 } from './actionSupport';
 import { commitAndPushRepo, inspectRepoCommitState } from './commitPushSupport';
+import { resolveDiffSourcePath } from './diffPathSupport';
 import {
   DiffPlan,
   launchOrReuseDiffSan,
@@ -97,6 +98,8 @@ interface HistoryDiffEntry {
 
 /** Temp modified-side file -> commit context, for cross-file hunk navigation. */
 const historyDiffRegistry = new Map<string, HistoryDiffEntry>();
+/** Temp diff/history file path -> actual repository file path. */
+const diffTempToSourceMap = new Map<string, string>();
 
 let lastHunkNav: { key: string; action: 'next' | 'prev'; time: number } | null = null;
 const DOUBLE_PRESS_MS = 500;
@@ -348,11 +351,40 @@ export function activate(context: vscode.ExtensionContext): void {
         await repoScopeController.openChange(node.repoRoot, node.relPath);
       },
     ),
+    vscode.commands.registerCommand(
+      'githubSan.jumpToSource',
+      async (node?: { repoRoot?: string; relPath?: string }, ...rest: unknown[]) => {
+        if (node?.repoRoot && node?.relPath && repoScopeController) {
+          await repoScopeController.openSource(node.repoRoot, node.relPath);
+          return;
+        }
+        const editorCtx = getActiveEditorContext();
+        const args = node !== undefined ? [node, ...rest] : rest;
+        const extracted = extractFilePaths(args, editorCtx);
+        const rawPath = extracted.paths[0];
+        if (!rawPath) {
+          vscode.window.showWarningMessage('Select a file first.');
+          return;
+        }
+        const actualPath = resolveDiffSourcePath(rawPath, diffTempToSourceMap);
+        if (!fs.existsSync(actualPath)) {
+          vscode.window.showWarningMessage(`File does not exist on disk: ${actualPath}`);
+          return;
+        }
+        const uri = vscode.Uri.file(actualPath);
+        await vscode.commands.executeCommand('vscode.open', uri, { preview: false });
+        await vscode.commands.executeCommand('revealInExplorer', uri);
+      },
+    ),
     vscode.window.tabGroups.onDidChangeTabs((event) => {
       for (const tab of event.closed) {
         const input = tab.input;
         if (input instanceof vscode.TabInputTextDiff && input.modified.scheme === 'file') {
           historyDiffRegistry.delete(path.resolve(input.modified.fsPath));
+          diffTempToSourceMap.delete(path.resolve(input.original.fsPath));
+          diffTempToSourceMap.delete(path.resolve(input.modified.fsPath));
+        } else if (input instanceof vscode.TabInputText && input.uri.scheme === 'file') {
+          diffTempToSourceMap.delete(path.resolve(input.uri.fsPath));
         }
       }
     }),
@@ -446,20 +478,32 @@ function jumpToDetailsTag(direction: 'prev' | 'next'): void {
   );
 }
 
+function resolveFirstPath(args: readonly unknown[]): {
+  readonly targetPath: string | undefined;
+  readonly invokedFromEditor: boolean;
+} {
+  const editorCtx = getActiveEditorContext();
+  const extracted = extractFilePaths(args, editorCtx);
+  const raw = extracted.paths[0];
+  return {
+    targetPath: raw ? resolveDiffSourcePath(raw, diffTempToSourceMap) : undefined,
+    invokedFromEditor: extracted.invokedFromEditor,
+  };
+}
+
 async function handleGithubUrlCommand(
   args: readonly unknown[],
   onSuccess: (url: string) => Promise<void>,
 ): Promise<void> {
   const editorCtx = getActiveEditorContext();
-  const extracted = extractFilePaths(args, editorCtx);
-  const targetPath = extracted.paths[0];
+  const { targetPath, invokedFromEditor } = resolveFirstPath(args);
   if (!targetPath) {
     vscode.window.showWarningMessage('Select a local file or folder inside a Git repository first.');
     return;
   }
 
   let lineRange: LineRange | null = null;
-  if (extracted.invokedFromEditor && editorCtx) {
+  if (invokedFromEditor && editorCtx) {
     lineRange = toLineRange(editorCtx.selection);
   }
 
@@ -473,9 +517,7 @@ async function handleGithubUrlCommand(
 }
 
 async function handleCopyPath(args: readonly unknown[]): Promise<void> {
-  const editorCtx = getActiveEditorContext();
-  const extracted = extractFilePaths(args, editorCtx);
-  const targetPath = extracted.paths[0];
+  const { targetPath } = resolveFirstPath(args);
   if (!targetPath) {
     vscode.window.showWarningMessage('Select a local file or folder first.');
     return;
@@ -485,9 +527,7 @@ async function handleCopyPath(args: readonly unknown[]): Promise<void> {
 }
 
 async function handleCopyHugoPath(args: readonly unknown[]): Promise<void> {
-  const editorCtx = getActiveEditorContext();
-  const extracted = extractFilePaths(args, editorCtx);
-  const targetPath = extracted.paths[0];
+  const { targetPath } = resolveFirstPath(args);
   if (!targetPath) {
     vscode.window.showWarningMessage('Select a local file or folder first.');
     return;
@@ -577,9 +617,7 @@ function openOpencodeWebview(title: string, origin: string, password: string, se
 }
 
 async function handleShowFileHistory(args: readonly unknown[]): Promise<void> {
-  const editorCtx = getActiveEditorContext();
-  const extracted = extractFilePaths(args, editorCtx);
-  const targetPath = extracted.paths[0];
+  const { targetPath } = resolveFirstPath(args);
   if (!targetPath) {
     vscode.window.showWarningMessage('Select a local file inside a Git repository first.');
     return;
@@ -714,6 +752,9 @@ async function openCommitFileDiff(
     materializeCommitFileDiff(repoRoot, relPath, parentRelPath, displayBase, commit),
     listCommitFiles(repoRoot, commit.hash).catch((): CommitFile[] => []),
   ]);
+  const actualSourcePath = path.join(repoRoot, ...relPath.split('/'));
+  diffTempToSourceMap.set(path.resolve(materialized.leftFile), actualSourcePath);
+  diffTempToSourceMap.set(path.resolve(materialized.rightFile), actualSourcePath);
   historyDiffRegistry.set(path.resolve(materialized.rightFile), {
     repoRoot,
     hash: commit.hash,
@@ -826,6 +867,7 @@ async function openFileAtRevision(
     `${path.parse(displayBase).name}.${shortHash}${path.extname(displayBase)}`,
   );
   fs.writeFileSync(tmpFile, at.content, 'utf8');
+  diffTempToSourceMap.set(path.resolve(tmpFile), path.join(repoRoot, ...relPath.split('/')));
   const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(tmpFile));
   await vscode.window.showTextDocument(doc, { preview: true });
 }
@@ -881,7 +923,7 @@ function truncateSubject(subject: string, max = 60): string {
 async function handleDiffWithDiffSan(args: readonly unknown[]): Promise<void> {
   const editorCtx = getActiveEditorContext();
   const extracted = extractFilePaths(args, editorCtx);
-  let targetPaths = [...extracted.paths];
+  let targetPaths = extracted.paths.map((p) => resolveDiffSourcePath(p, diffTempToSourceMap));
 
   if (targetPaths.length === 0) {
     const workspaceDirs = getLocalWorkspaceDirs();
@@ -918,9 +960,8 @@ async function handleCommitAndPush(
   activeExtensionPushes: Set<string>,
   presetMessage?: string,
 ): Promise<void> {
-  const editorCtx = getActiveEditorContext();
-  const extracted = extractFilePaths(args, editorCtx);
-  let targetPath = extracted.paths[0];
+  const { targetPath: initialTargetPath } = resolveFirstPath(args);
+  let targetPath = initialTargetPath;
   if (!targetPath) {
     const workspaceDirs = getLocalWorkspaceDirs();
     if (workspaceDirs.length === 1) {

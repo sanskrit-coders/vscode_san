@@ -218,4 +218,39 @@ test('changes webview prefills the message, renders trees, and commits', () => {
     fn();
   }
   assert.deepEqual(h.posted[h.posted.length - 1], { cmd: 'commit', push: false, message: 'ship it' });
+
+  // Right-click on a changed file offers "Jump to Source" and posts githubSan.jumpToSource.
+  const ctxBtns: FakeEl[] = [];
+  const ctxEl = makeEl({
+    querySelectorAll: (sel: string): FakeEl[] => {
+      if (sel !== 'button') return [];
+      ctxBtns.length = 0;
+      for (const m of ctxEl.innerHTML.matchAll(/<button data-i="(\d+)">([^<]*)<\/button>/g)) {
+        const idx = m[1];
+        const label = m[2];
+        ctxBtns.push(makeEl({ textContent: label, getAttribute: (n) => (n === 'data-i' ? idx : null) }));
+      }
+      return ctxBtns;
+    },
+  });
+  h.els.ctx = ctxEl;
+  const fileEl = makeEl();
+  fileEl.getAttribute = (name: string): string | null =>
+    name === 'data-repo' ? '/ws/a' : name === 'data-path' ? 'sub/f.md' : null;
+  const ctxTarget = makeEl();
+  ctxTarget.closest = (sel: string): FakeEl | null => (sel === '[data-path]' ? fileEl : null);
+  for (const fn of h.els.rows.listeners.contextmenu ?? []) {
+    fn({ clientX: 10, clientY: 20, target: ctxTarget, preventDefault: () => undefined });
+  }
+  assert.match(ctxEl.innerHTML, /Jump to Source/);
+  const jumpBtn = ctxBtns.find((b) => b.textContent === 'Jump to Source');
+  assert.ok(jumpBtn, 'expected Jump to Source button in context menu');
+  for (const fn of jumpBtn.listeners.click ?? []) {
+    fn();
+  }
+  assert.deepEqual(h.posted[h.posted.length - 1], {
+    cmd: 'runCommand',
+    command: 'githubSan.jumpToSource',
+    args: [{ repoRoot: '/ws/a', relPath: 'sub/f.md' }],
+  });
 });

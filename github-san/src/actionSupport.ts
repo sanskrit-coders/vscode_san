@@ -1,4 +1,9 @@
+import { GIT_REV_SCHEME } from './diffPathSupport';
 import { LineRange } from './gitHubUrlResolver';
+
+function isLocalPathScheme(scheme: string): boolean {
+  return scheme === 'file' || scheme === GIT_REV_SCHEME;
+}
 
 export interface UriLike {
   readonly scheme: string;
@@ -41,7 +46,7 @@ export function extractFilePaths(
 
   const pushUri = (candidate: unknown): void => {
     const uri = unwrapUri(candidate);
-    if (uri && uri.scheme === 'file' && uri.fsPath && !seen.has(uri.fsPath)) {
+    if (uri && isLocalPathScheme(uri.scheme) && uri.fsPath && !seen.has(uri.fsPath)) {
       seen.add(uri.fsPath);
       paths.push(uri.fsPath);
     }
@@ -58,7 +63,7 @@ export function extractFilePaths(
     pushUri(arg);
   }
 
-  if (paths.length === 0 && activeEditor?.uri.scheme === 'file' && activeEditor.uri.fsPath) {
+  if (paths.length === 0 && activeEditor && isLocalPathScheme(activeEditor.uri.scheme) && activeEditor.uri.fsPath) {
     return { paths: [activeEditor.uri.fsPath], invokedFromEditor: true };
   }
 
@@ -68,7 +73,7 @@ export function extractFilePaths(
     paths.length === 1 &&
     activeEditor !== null &&
     activeEditor !== undefined &&
-    activeEditor.uri.scheme === 'file' &&
+    isLocalPathScheme(activeEditor.uri.scheme) &&
     activeEditor.uri.fsPath === paths[0];
 
   return { paths, invokedFromEditor };

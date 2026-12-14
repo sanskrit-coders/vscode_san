@@ -58,6 +58,12 @@ test('extractFilePaths handles explorer single, multi-select, SCM, editor, and p
     extractFilePaths([{ scheme: 'untitled', fsPath: 'Untitled-1' }], null),
     { paths: [], invokedFromEditor: false },
   );
+
+  // github-san-rev virtual diff URIs preserve the real source fsPath
+  assert.deepEqual(
+    extractFilePaths([{ scheme: 'github-san-rev', fsPath: '/repo/a.md' }], null),
+    { paths: ['/repo/a.md'], invokedFromEditor: false },
+  );
 });
 
 test('toLineRange converts 0-based selections and trims trailing whole-line newline', () => {

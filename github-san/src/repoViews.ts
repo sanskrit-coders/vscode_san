@@ -1,7 +1,7 @@
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { buildGitRevUriParts, GIT_REV_SCHEME, parseGitRevQuery } from './diffPathSupport';
 import {
   inspectRepoCommitState,
   pushRepoAndSubmodules,
@@ -274,6 +274,20 @@ export class RepoScopeController implements vscode.Disposable {
   constructor(context: vscode.ExtensionContext) {
     this.changesWebview = new ChangesWebviewProvider(this);
     this.subscriptions.push(
+      vscode.workspace.registerTextDocumentContentProvider(GIT_REV_SCHEME, {
+        async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
+          const parsed = parseGitRevQuery(uri.query);
+          if (!parsed || parsed.rev === 'EMPTY') {
+            return '';
+          }
+          try {
+            const at = await getFileContentAtCommit(parsed.repoRoot, parsed.rev, parsed.relPath);
+            return at.found ? at.content : '';
+          } catch {
+            return '';
+          }
+        },
+      }),
       vscode.window.registerWebviewViewProvider('githubSan.repoTreeView', this.repoWebview, {
         webviewOptions: { retainContextWhenHidden: true },
       }),
@@ -549,29 +563,42 @@ export class RepoScopeController implements vscode.Disposable {
     } catch {
       head = '';
     }
-    let work = '';
-    try {
-      work = fs.readFileSync(absPath, 'utf8');
-    } catch {
-      work = '';
-    }
-    if (!head && !work) {
+    const existsOnDisk = fs.existsSync(absPath);
+    if (!head && !existsOnDisk) {
       vscode.window.showWarningMessage(`No content available for ${relPath}.`);
       return;
     }
     const base = path.basename(relPath);
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-change-'));
-    const leftFile = path.join(tmpDir, `HEAD_${base}`);
-    const rightFile = path.join(tmpDir, `work_${base}`);
-    fs.writeFileSync(leftFile, head, 'utf8');
-    fs.writeFileSync(rightFile, work, 'utf8');
+    const leftParts = buildGitRevUriParts(repoRoot, relPath, head ? 'HEAD' : 'EMPTY');
+    const leftUri = vscode.Uri.from(leftParts);
+    const rightUri = existsOnDisk
+      ? vscode.Uri.file(absPath)
+      : vscode.Uri.from(buildGitRevUriParts(repoRoot, relPath, 'EMPTY'));
     await vscode.commands.executeCommand(
       'vscode.diff',
-      vscode.Uri.file(leftFile),
-      vscode.Uri.file(rightFile),
+      leftUri,
+      rightUri,
       `${base} (HEAD ↔ working tree)`,
       { preview: true },
     );
+  }
+
+  async openSource(repoRoot: string, relPath: string): Promise<void> {
+    const absPath = path.join(repoRoot, ...relPath.split('/'));
+    if (!fs.existsSync(absPath)) {
+      let cur = path.dirname(absPath);
+      while (cur && !fs.existsSync(cur) && cur !== path.dirname(cur)) {
+        cur = path.dirname(cur);
+      }
+      vscode.window.showWarningMessage(`File does not exist on disk: ${relPath}`);
+      if (cur && fs.existsSync(cur)) {
+        await vscode.commands.executeCommand('revealInExplorer', vscode.Uri.file(cur));
+      }
+      return;
+    }
+    const uri = vscode.Uri.file(absPath);
+    await vscode.commands.executeCommand('vscode.open', uri, { preview: false });
+    await vscode.commands.executeCommand('revealInExplorer', uri);
   }
 
   /** Commit (and optionally push) every repo under the scope with work to do. */

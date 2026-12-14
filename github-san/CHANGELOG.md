@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.19.1
+
+- Added **Jump to Source** (`githubSan.jumpToSource`) to the Changes panel file context menu (and diff editor context menu) to open the actual source file and reveal it in the Explorer view.
+- Fixed diff views copying `/tmp/...` paths: Changes diffs now open the real working-tree file on the right side and use a virtual `github-san-rev` URI carrying the actual repository path on the left (`HEAD`) side; History diffs also map temporary revision files back to their real repository paths for **Copy Path**, **Copy Hugo Path**, **Copy GitHub URL**, and **Open on GitHub**.
+
 ## 1.19.0
 
 - New **Copy Hugo Path** (`Github-san: Copy Hugo Path`, right-click in Explorer/Editor/tab, `Ctrl+Shift+C`): copies the root-relative `js_include`-style URL for the file or folder — `/<repo>/content/…` without the `.md` suffix (`_index.md` collapses to its directory) and `/<repo>/static/…` with the file name kept. `Ctrl+Shift+C` no longer triggers VS Code's built-in Copy Relative Path (terminal copy still works when the terminal is focused).

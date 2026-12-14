@@ -280,6 +280,7 @@ export function changesViewHtml(nonce: string, cspSource: string): string {
     + 'if(f){const repo=f.getAttribute("data-repo"),p=f.getAttribute("data-path");'
     + 'showCtx(ev.clientX,ev.clientY,['
     + '["Open Diff",["githubSan.openRepoChange",[{repoRoot:repo,relPath:p}]]],'
+    + '["Jump to Source",["githubSan.jumpToSource",[{repoRoot:repo,relPath:p}]]],'
     + '["Diff with diff_san",["githubSan.diffWithDiffSan",[{scheme:"file",fsPath:repo+"/"+p}]]],'
     + '["Copy Path",["githubSan.copyPath",[{scheme:"file",fsPath:repo+"/"+p}]]],'
     + '["Open on GitHub",["githubSan.openInBrowser",[{scheme:"file",fsPath:repo+"/"+p}]]] ]'
