@@ -6,8 +6,10 @@ import {
   escapeGlobLiteral,
   locatorViewHtml,
   parseRegexQuery,
+  parseSequenceRegexQuery,
   regexProbePatterns,
   relativeToRoots,
+  sequenceProbePatterns,
   shapeLocatorRows,
   toSlashes,
 } from './locatorWebview';
@@ -90,11 +92,14 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     const slash = parseRegexQuery(rawValue.trim());
+    const sequence = !slash && !regexMode ? parseSequenceRegexQuery(query) : null;
     const mySeq = ++this.seq;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       if (slash || regexMode) {
         void this.runRegexSearch(mySeq, slash ?? { source: query, flags: '' });
+      } else if (sequence) {
+        void this.runRegexSearch(mySeq, sequence, sequenceProbePatterns(query));
       } else {
         void this.runLiteralSearch(mySeq, query);
       }
@@ -167,7 +172,11 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
    * bounded by the listing cap (surfaced via the truncated hint); the same
    * listing doubles as the directory probe.
    */
-  private async runRegexSearch(seq: number, parsed: { source: string; flags: string }): Promise<void> {
+  private async runRegexSearch(
+    seq: number,
+    parsed: { source: string; flags: string },
+    probePatternsOverride?: readonly string[],
+  ): Promise<void> {
     let re: RegExp;
     try {
       re = new RegExp(parsed.source, parsed.flags.replace(/g/g, ''));
@@ -189,7 +198,7 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
       // Caveat: patterns whose every usable literal is optional
       // (alternations, quantified groups) can miss matches that omit them —
       // the truncation hint covers the bounded-recall cases.
-      const patterns = regexProbePatterns(parsed.source);
+      const patterns = probePatternsOverride ?? regexProbePatterns(parsed.source);
       const probedLists = await Promise.all(
         patterns.map((pattern) => vscode.workspace.findFiles(pattern, exclude, PREFILTER_CAP, cts.token)),
       );

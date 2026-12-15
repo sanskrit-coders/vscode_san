@@ -173,7 +173,60 @@ export function combineExcludePatterns(
     return patterns[0];
   }
   return `{${patterns.join(',')}}`;
-}const SLASH_REGEX = /^\/(.*)\/([a-z]*)$/;
+}export function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Parses space-separated terms in a plain Locate query into a sequence regex
+ * (`notes Atreya` -> `notes.*Atreya`) so all paths containing those terms in
+ * order match. Returns null for single-token queries.
+ */
+export function parseSequenceRegexQuery(query: string): RegexQuery | null {
+  const tokens = query.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) {
+    return null;
+  }
+  return {
+    source: tokens.map(escapeRegexLiteral).join('.*'),
+    flags: '',
+  };
+}
+
+/**
+ * Indexed glob probes for space-separated sequence queries (`t1 t2 ...`):
+ * combines ordered cross-segment/same-segment probes with per-token probes
+ * so large workspaces stay within `findFiles` caps.
+ */
+export function sequenceProbePatterns(query: string): string[] {
+  const tokens = query.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) {
+    return regexProbePatterns(query);
+  }
+  const patterns: string[] = [];
+  const seen = new Set<string>();
+  const add = (p: string): void => {
+    if (!seen.has(p)) {
+      seen.add(p);
+      patterns.push(p);
+    }
+  };
+  const escaped = tokens.map(escapeGlobLiteral);
+  add(`**/*${escaped.join('*')}*`);
+  const first = escaped[0];
+  const last = escaped[escaped.length - 1];
+  add(`**/*${first}*/**/*${last}*`);
+  add(`**/*${first}*/**/*${last}*/**`);
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].length >= 2) {
+      add(`**/*${escaped[i]}*`);
+      add(`**/*${escaped[i]}*/**`);
+    }
+  }
+  return patterns;
+}
+
+const SLASH_REGEX = /^\/(.*)\/([a-z]*)$/;
 const VALID_REGEX_FLAGS = /^[dgimsuvy]*$/;
 
 /**
@@ -316,7 +369,7 @@ const RUN_CMD = 'function runCmd(c,a){vscode.postMessage({cmd:"runCommand",comma
 
 export function locatorViewHtml(nonce: string, cspSource: string): string {
   const body =
-    '<div id="bar"><input id="q" type="text" placeholder="Type to locate — /re/flags for regex, Enter jumps to first match" autocomplete="off" spellcheck="false">' +
+    '<div id="bar"><input id="q" type="text" placeholder="Type to locate — space-separated terms match in sequence, /re/flags for regex" autocomplete="off" spellcheck="false">' +
     '<button id="rx" title="Use regular expression">.*</button></div>' +
     '<div id="rows"></div>';
   const script =
@@ -325,7 +378,7 @@ export function locatorViewHtml(nonce: string, cspSource: string): string {
     'function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}' +
     'function render(hint){' +
     'const box=document.getElementById("rows");' +
-    'if(!ROWS.length){box.innerHTML="<div id=\\"hint\\">"+esc(hint||"Type to locate a file or folder — Enter jumps to the first match, clicking a file opens a preview. Use /pattern/ or /pattern/flags for regex.")+"</div>";return;}' +
+    'if(!ROWS.length){box.innerHTML="<div id=\\"hint\\">"+esc(hint||"Type to locate a file or folder — space-separated terms match in sequence (e.g. notes Atreya), Enter jumps to the first match, clicking opens a preview. Use /pattern/ or /pattern/flags for regex.")+"</div>";return;}' +
     'let h="";' +
     'for(const r of ROWS){const dir=r.kind==="dir";h+="<div class=\\"row file"+(dir?" dir":"")+"\\" data-fs=\\""+esc(r.fsPath)+"\\" data-kind=\\""+esc(r.kind||"file")+"\\" title=\\""+esc((dir?"Folder ":"")+r.fsPath)+"\\"><span class=\\"lbl\\">"+esc(r.label)+"</span><span class=\\"meta\\">"+esc(r.detail)+"</span></div>";}' +
     'box.innerHTML=h;}' +

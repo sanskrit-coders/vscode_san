@@ -7,11 +7,14 @@ import {
   deriveDirRows,
   deriveDirRowsForRegex,
   escapeGlobLiteral,
+  escapeRegexLiteral,
   literalChunks,
   locatorViewHtml,
   parseRegexQuery,
+  parseSequenceRegexQuery,
   regexProbePatterns,
   relativeToRoots,
+  sequenceProbePatterns,
   shapeLocatorRows,
 } from '../locatorWebview';
 
@@ -186,4 +189,40 @@ test('locator view is a webview in the explorer container with a view activation
     activationEvents.includes('onView:githubSan.locatorView'),
     'expected an onView activation event for the locator view',
   );
+});
+
+test('parseSequenceRegexQuery converts space-separated strings into ordered sequence regexes', () => {
+  assert.equal(parseSequenceRegexQuery('notes'), null);
+  assert.equal(parseSequenceRegexQuery('   notes   '), null);
+  assert.deepEqual(parseSequenceRegexQuery('notes Atreya'), { source: 'notes.*Atreya', flags: '' });
+  assert.deepEqual(parseSequenceRegexQuery('  notes   Atreya  01.md '), {
+    source: 'notes.*Atreya.*01\\.md',
+    flags: '',
+  });
+  const parsed = parseSequenceRegexQuery('notes Atreya')!;
+  const re = new RegExp(parsed.source, parsed.flags);
+  assert.ok(re.test('vishvAsa/notes/content/Atreya/01.md'));
+  assert.ok(re.test('notes_Atreya.md'));
+  assert.ok(!re.test('Atreya/notes/01.md'));
+  assert.deepEqual(
+    deriveDirRowsForRegex(
+      ['/ws/vishvAsa/notes/content/Atreya/01.md', '/ws/Atreya/notes/02.md'],
+      re,
+      ['/ws'],
+    ),
+    [{ fsPath: '/ws/vishvAsa/notes/content/Atreya', label: 'Atreya/', detail: 'vishvAsa/notes/content', kind: 'dir' }],
+  );
+});
+
+test('sequenceProbePatterns includes ordered same-segment, cross-segment, and per-token globs', () => {
+  assert.deepEqual(sequenceProbePatterns('notes Atreya'), [
+    '**/*notes*Atreya*',
+    '**/*notes*/**/*Atreya*',
+    '**/*notes*/**/*Atreya*/**',
+    '**/*notes*',
+    '**/*notes*/**',
+    '**/*Atreya*',
+    '**/*Atreya*/**',
+  ]);
+  assert.equal(escapeRegexLiteral('a.b+c'), 'a\\.b\\+c');
 });

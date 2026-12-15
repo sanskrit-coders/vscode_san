@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.19.4
+
+- **Locate view:** Space-separated terms now match all files and folders where those terms occur in sequence (e.g. `notes Atreya` matches `.*notes.*Atreya`, using ordered same-segment, cross-segment, and per-term glob probes).
+
 ## 1.19.3
 
 - Scaled the **Open in OpenCode GUI** webview to match VS Code's `editor.fontSize` setting (`zoom: editorFontSize / 14` with viewport-compensated `width`/`height` and `h-dvh`/`h-screen` overrides so layout fits cleanly without overflow).
