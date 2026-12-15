@@ -574,6 +574,7 @@ async function handleOpenInOpencode(args: readonly unknown[]): Promise<void> {
           executable,
           onProgress: (message) => progress.report({ message }),
           isCancelled,
+          getFontSize: () => vscode.workspace.getConfiguration('editor').get<number>('fontSize'),
         });
         if (isCancelled()) {
           throw new Error('Open in OpenCode cancelled.');

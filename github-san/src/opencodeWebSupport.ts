@@ -19,6 +19,7 @@ export interface RunningOpencodeServer {
   readonly password: string;
   readonly child: ChildProcess;
   readonly proxyServer?: http.Server;
+  readonly fontSizeRef?: { current?: () => number | undefined };
 }
 
 export interface OpencodeModelEntry {
@@ -47,7 +48,10 @@ export interface EnsureServerOptions {
   readonly startupTimeoutMs?: number;
   readonly onProgress?: (message: string) => void;
   readonly isCancelled?: () => boolean;
+  readonly getFontSize?: () => number | undefined;
 }
+
+export const OPENCODE_BASE_FONT_SIZE = 14;
 
 const LISTENING_PATTERN = /server listening on (https?:\/\/\S+)/;
 const PASSWORD_PATTERN = /server password (\S+)/;
@@ -559,26 +563,63 @@ export function addScriptSha256ToCsp(csp: string | string[], scriptBody: string)
   return Array.isArray(csp) ? csp.map(patchOne) : patchOne(csp);
 }
 
-export function injectSeedIntoHtml(html: string, seed: OpencodeModelStore | null): string {
-  if (!seed) {
+export function buildFontScaleStyle(fontSize: number | undefined): string {
+  if (typeof fontSize !== 'number' || !Number.isFinite(fontSize) || fontSize <= 0) {
+    return '';
+  }
+  if (Math.abs(fontSize - OPENCODE_BASE_FONT_SIZE) < 0.5) {
+    return '';
+  }
+  const scale = Math.min(4, Math.max(0.5, fontSize / OPENCODE_BASE_FONT_SIZE));
+  const z = Number(scale.toFixed(4));
+  return (
+    `<style id="opencode-san-font-scale">` +
+    `html{zoom:${z};width:calc(100vw / ${z});height:calc(100vh / ${z});}` +
+    `body{width:100%;height:100%;}` +
+    `.h-dvh,.h-screen{height:100%!important;}` +
+    `.min-h-dvh,.min-h-screen{min-height:100%!important;}` +
+    `.w-screen{width:100%!important;}` +
+    `</style>`
+  );
+}
+
+export function injectSeedIntoHtml(html: string, seed: OpencodeModelStore | null, fontSize?: number): string {
+  const styleTag = buildFontScaleStyle(fontSize);
+  if (!seed && !styleTag) {
     return html;
   }
-  const match = /<head\b[^>]*>/i.exec(html);
-  if (!match) {
+  let out = html;
+  const headOpen = /<head\b[^>]*>/i.exec(out);
+  if (!headOpen) {
     return html;
   }
-  const pos = match.index + match[0].length;
-  return `${html.slice(0, pos)}${buildModelSeedScript(seed)}${html.slice(pos)}`;
+  if (seed) {
+    const pos = headOpen.index + headOpen[0].length;
+    out = `${out.slice(0, pos)}${buildModelSeedScript(seed)}${out.slice(pos)}`;
+  }
+  if (styleTag) {
+    const headClose = /<\/head\s*>/i.exec(out);
+    if (headClose) {
+      out = `${out.slice(0, headClose.index)}${styleTag}${out.slice(headClose.index)}`;
+    } else {
+      const openAgain = /<head\b[^>]*>/i.exec(out);
+      const pos = openAgain ? openAgain.index + openAgain[0].length : 0;
+      out = `${out.slice(0, pos)}${styleTag}${out.slice(pos)}`;
+    }
+  }
+  return out;
 }
 
 /**
  * Starts a lightweight loopback HTTP/WebSocket proxy in front of `opencode serve`
- * that seeds `localStorage["opencode.global.dat:model"]` on HTML responses so
- * OpenCode Desktop / CLI favorite models appear in the VS Code webview.
+ * that seeds `localStorage["opencode.global.dat:model"]` (and optional font scaling)
+ * on HTML responses so OpenCode Desktop / CLI favorite models and VS Code editor
+ * font sizes are reflected in the embedded webview.
  */
 export async function startOpencodeWebProxy(
   upstreamOrigin: string,
   getModelSeed: () => OpencodeModelStore | null = () => readOpencodeModelPreferences(),
+  getFontSize?: () => number | undefined,
 ): Promise<{ readonly origin: string; readonly server: http.Server }> {
   const upstream = new URL(upstreamOrigin);
   const upstreamHost = upstream.host;
@@ -651,14 +692,16 @@ export async function startOpencodeWebProxy(
         upstreamRes.on('end', () => {
           const html = Buffer.concat(chunks).toString('utf8');
           const seed = getModelSeed();
-          const injected = injectSeedIntoHtml(html, seed);
+          const fontSize = getFontSize?.();
+          const hasHead = /<head\b[^>]*>/i.test(html);
+          const injected = injectSeedIntoHtml(html, seed, fontSize);
           const outHeaders: http.OutgoingHttpHeaders = { ...upstreamRes.headers };
           delete outHeaders['content-length'];
           delete outHeaders['content-encoding'];
           delete outHeaders['transfer-encoding'];
           outHeaders['cache-control'] = 'no-store';
           const csp = outHeaders['content-security-policy'];
-          if (seed && injected !== html && csp !== undefined) {
+          if (seed && hasHead && csp !== undefined) {
             outHeaders['content-security-policy'] = addScriptSha256ToCsp(
               typeof csp === 'number' ? String(csp) : csp,
               buildModelSeedScriptBody(seed),
@@ -733,6 +776,9 @@ export class OpencodeServerManager {
     const root = path.resolve(rootDir);
     const existing = this.servers.get(root);
     if (existing && (await probeServer(existing.origin, existing.password))) {
+      if (existing.fontSizeRef && options.getFontSize) {
+        existing.fontSizeRef.current = options.getFontSize;
+      }
       return { origin: existing.origin, password: existing.password };
     }
     if (existing) {
@@ -779,8 +825,9 @@ export class OpencodeServerManager {
         if (url && password && (await probeServer(url, password))) {
           child.removeAllListeners('error');
           child.removeAllListeners('exit');
-          const proxy = await startOpencodeWebProxy(url);
-          this.servers.set(root, { origin: proxy.origin, password, child, proxyServer: proxy.server });
+          const fontSizeRef: { current?: () => number | undefined } = { current: options.getFontSize };
+          const proxy = await startOpencodeWebProxy(url, undefined, () => fontSizeRef.current?.());
+          this.servers.set(root, { origin: proxy.origin, password, child, proxyServer: proxy.server, fontSizeRef });
           return { origin: proxy.origin, password };
         }
         if (Date.now() >= deadline) {

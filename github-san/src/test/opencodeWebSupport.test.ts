@@ -10,6 +10,7 @@ import {
   addScriptSha256ToCsp,
   authTokenFor,
   basicAuthHeader,
+  buildFontScaleStyle,
   buildModelSeedScript,
   buildModelSeedScriptBody,
   computeScriptSha256,
@@ -333,13 +334,18 @@ test('startOpencodeWebProxy injects seed into HTML and updates CSP while passing
   });
   await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
   const upPort = (upstream.address() as import('node:net').AddressInfo).port;
-  const proxy = await startOpencodeWebProxy(`http://127.0.0.1:${upPort}`, () => seed);
+  const proxy = await startOpencodeWebProxy(
+    `http://127.0.0.1:${upPort}`,
+    () => seed,
+    () => 25,
+  );
   try {
     const htmlResp = await fetch(`${proxy.origin}/session/ses_1`, { headers: { Accept: 'text/html' } });
     assert.equal(htmlResp.status, 200);
     const body = await htmlResp.text();
     assert.match(body, /opencode-san-model-seed/);
     assert.match(body, /antigravity-gemini-4-hydrogen-xhigh/);
+    assert.match(body, /<style id="opencode-san-font-scale">html\{zoom:1\.7857;/);
     const expectedCsp = addScriptSha256ToCsp(
       "default-src 'self'; script-src 'self' 'sha256-upstream'",
       buildModelSeedScriptBody(seed),
@@ -355,4 +361,14 @@ test('startOpencodeWebProxy injects seed into HTML and updates CSP while passing
     upstream.closeAllConnections?.();
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
   }
+});
+
+test('buildFontScaleStyle matches VS Code editor.fontSize cleanly', () => {
+  assert.equal(buildFontScaleStyle(undefined), '');
+  assert.equal(buildFontScaleStyle(14), '');
+  const style25 = buildFontScaleStyle(25);
+  assert.match(style25, /zoom:1\.7857/);
+  assert.match(style25, /calc\(100vw \/ 1\.7857\)/);
+  const htmlOnlyFont = injectSeedIntoHtml('<!doctype html><html><head><link rel="stylesheet"></head><body></body></html>', null, 25);
+  assert.match(htmlOnlyFont, /<link rel="stylesheet"><style id="opencode-san-font-scale">.*<\/style><\/head>/);
 });

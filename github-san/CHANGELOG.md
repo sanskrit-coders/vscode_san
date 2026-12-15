@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.19.3
+
+- Scaled the **Open in OpenCode GUI** webview to match VS Code's `editor.fontSize` setting (`zoom: editorFontSize / 14` with viewport-compensated `width`/`height` and `h-dvh`/`h-screen` overrides so layout fits cleanly without overflow).
+
 ## 1.19.2
 
 - Fixed **Open in OpenCode GUI** missing the user's favorite models (and hidden/shown model visibility & default variants): `OpencodeServerManager` now reads OpenCode Desktop (`drafts.sqlite`) and CLI (`model.json`) model preferences and seeds `opencode.global.dat:model` in `localStorage` via a lightweight loopback proxy before the embedded web UI boots.
