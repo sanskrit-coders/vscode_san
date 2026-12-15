@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.19.2
+
+- Fixed **Open in OpenCode GUI** missing the user's favorite models (and hidden/shown model visibility & default variants): `OpencodeServerManager` now reads OpenCode Desktop (`drafts.sqlite`) and CLI (`model.json`) model preferences and seeds `opencode.global.dat:model` in `localStorage` via a lightweight loopback proxy before the embedded web UI boots.
+
 ## 1.19.1
 
 - Added **Jump to Source** (`githubSan.jumpToSource`) to the Changes panel file context menu (and diff editor context menu) to open the actual source file and reveal it in the Explorer view.

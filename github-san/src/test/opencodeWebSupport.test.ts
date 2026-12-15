@@ -4,22 +4,30 @@ import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import test from 'node:test';
+import * as vm from 'node:vm';
 import {
   addFileContext,
+  addScriptSha256ToCsp,
   authTokenFor,
   basicAuthHeader,
+  buildModelSeedScript,
+  buildModelSeedScriptBody,
+  computeScriptSha256,
   createSession,
   getFreePort,
   HARNESS_ENV_DENYLIST,
+  injectSeedIntoHtml,
   OpencodeServerManager,
   parseServeBanner,
   pickServerRoot,
   probeServer,
+  readOpencodeModelPreferences,
   resolveOpencodeBinary,
   sanitizeServeEnv,
   serverKeyForOrigin,
   sessionTitleFor,
   sessionWebUrl,
+  startOpencodeWebProxy,
 } from '../opencodeWebSupport';
 
 function makeExecutable(dir: string, name = 'opencode'): string {
@@ -212,7 +220,139 @@ test('end-to-end: serve, reuse, session, and context against a real server', { s
     const target = path.join(rootDir, 'probe.md');
     fs.writeFileSync(target, 'hello\n', 'utf8');
     await addFileContext(first.origin, first.password, sessionId, target);
+
+    const htmlRes = await fetch(sessionWebUrl(first.origin, first.password, sessionId), {
+      headers: { Accept: 'text/html', Authorization: basicAuthHeader(first.password) },
+    });
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    const expectedPrefs = readOpencodeModelPreferences();
+    if (expectedPrefs) {
+      assert.match(html, /<script id="opencode-san-model-seed">/);
+      const csp = htmlRes.headers.get('content-security-policy');
+      if (csp) {
+        const expectedHash = computeScriptSha256(buildModelSeedScriptBody(expectedPrefs));
+        assert.ok(csp.includes(`'sha256-${expectedHash}'`), `expected CSP to allow seed script hash: ${csp}`);
+      }
+    }
   } finally {
     manager.dispose();
+  }
+});
+
+test('readOpencodeModelPreferences merges desktop sqlite and cli model.json cleanly', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-model-prefs-'));
+  try {
+    const cliModelPath = path.join(dir, 'model.json');
+    fs.writeFileSync(
+      cliModelPath,
+      JSON.stringify({
+        recent: [{ providerID: 'opencode', modelID: 'cli-recent' }],
+        favorite: [{ providerID: 'opencode', modelID: 'cli-fav' }],
+        variant: { 'opencode/cli-fav': 'high' },
+      }),
+      'utf8',
+    );
+    const missingDb = path.join(dir, 'nonexistent.sqlite');
+    const prefs = readOpencodeModelPreferences({ draftsDbPath: missingDb, cliModelPath });
+    assert.ok(prefs);
+    assert.deepEqual(prefs.favorite, [{ providerID: 'opencode', modelID: 'cli-fav' }]);
+    assert.deepEqual(prefs.recent, [{ providerID: 'opencode', modelID: 'cli-recent' }]);
+    assert.deepEqual(prefs.variant, { 'opencode/cli-fav': 'high' });
+
+    if (fs.existsSync(path.join(os.homedir(), '.config', 'ai.opencode.desktop', 'drafts.sqlite'))) {
+      const desktopPrefs = readOpencodeModelPreferences({ cliModelPath: path.join(dir, 'no-cli.json') });
+      assert.ok(desktopPrefs);
+      assert.ok(Array.isArray(desktopPrefs.favorite));
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('injectSeedIntoHtml seeds localStorage favorites and tracks desktop vs local changes', () => {
+  const seed = {
+    user: [{ providerID: 'opencode', modelID: 'm1', visibility: 'show' }],
+    recent: [{ providerID: 'opencode', modelID: 'm1' }],
+    favorite: [
+      { providerID: 'google', modelID: 'antigravity-gemini-4-hydrogen-xhigh' },
+      { providerID: 'opencode', modelID: 'muse-ember-1.1-free' },
+    ],
+    variant: { 'google/antigravity-gemini-4-hydrogen-xhigh': 'default' },
+  };
+  const html = injectSeedIntoHtml('<!doctype html><html><head><title>OpenCode</title></head><body></body></html>', seed);
+  const match = /<script id="opencode-san-model-seed">([\s\S]*?)<\/script>/.exec(html);
+  assert.ok(match, 'expected seed script inside <head>');
+
+  const storage = new Map<string, string>();
+  const fakeLocalStorage = {
+    getItem: (k: string) => storage.get(k) ?? null,
+    setItem: (k: string, v: string) => storage.set(k, String(v)),
+  };
+  vm.runInNewContext(match[1], { localStorage: fakeLocalStorage });
+
+  const seeded = JSON.parse(storage.get('opencode.global.dat:model') ?? '{}');
+  assert.equal(seeded.favorite.length, 2);
+  assert.equal(seeded.favorite[0].modelID, 'antigravity-gemini-4-hydrogen-xhigh');
+
+  // If user adds a local favorite in the webview, a subsequent seed preserves it while syncing desktop removals.
+  seeded.favorite.push({ providerID: 'local', modelID: 'extra-fav' });
+  storage.set('opencode.global.dat:model', JSON.stringify(seeded));
+  const updatedScript = buildModelSeedScript({
+    ...seed,
+    favorite: [{ providerID: 'google', modelID: 'antigravity-gemini-4-hydrogen-xhigh' }],
+  });
+  const m2 = /<script id="opencode-san-model-seed">([\s\S]*?)<\/script>/.exec(updatedScript)!;
+  vm.runInNewContext(m2[1], { localStorage: fakeLocalStorage });
+
+  const after = JSON.parse(storage.get('opencode.global.dat:model') ?? '{}');
+  assert.deepEqual(after.favorite, [
+    { providerID: 'google', modelID: 'antigravity-gemini-4-hydrogen-xhigh' },
+    { providerID: 'local', modelID: 'extra-fav' },
+  ]);
+});
+
+test('startOpencodeWebProxy injects seed into HTML and updates CSP while passing API JSON through untouched', async () => {
+  const seed = {
+    user: [],
+    recent: [],
+    favorite: [{ providerID: 'google', modelID: 'antigravity-gemini-4-hydrogen-xhigh' }],
+    variant: {},
+  };
+  const upstream = http.createServer((req, res) => {
+    if (req.url === '/api/info') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, host: req.headers.host }));
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Security-Policy': "default-src 'self'; script-src 'self' 'sha256-upstream'",
+    });
+    res.end('<!doctype html><html><head><title>OC</title></head><body>ok</body></html>');
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upPort = (upstream.address() as import('node:net').AddressInfo).port;
+  const proxy = await startOpencodeWebProxy(`http://127.0.0.1:${upPort}`, () => seed);
+  try {
+    const htmlResp = await fetch(`${proxy.origin}/session/ses_1`, { headers: { Accept: 'text/html' } });
+    assert.equal(htmlResp.status, 200);
+    const body = await htmlResp.text();
+    assert.match(body, /opencode-san-model-seed/);
+    assert.match(body, /antigravity-gemini-4-hydrogen-xhigh/);
+    const expectedCsp = addScriptSha256ToCsp(
+      "default-src 'self'; script-src 'self' 'sha256-upstream'",
+      buildModelSeedScriptBody(seed),
+    );
+    assert.equal(htmlResp.headers.get('content-security-policy'), expectedCsp);
+
+    const apiResp = await fetch(`${proxy.origin}/api/info`);
+    assert.equal(apiResp.status, 200);
+    assert.deepEqual(await apiResp.json(), { ok: true, host: `127.0.0.1:${upPort}` });
+  } finally {
+    proxy.server.closeAllConnections?.();
+    await new Promise<void>((resolve) => proxy.server.close(() => resolve()));
+    upstream.closeAllConnections?.();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
   }
 });

@@ -1,5 +1,7 @@
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, execFileSync, spawn } from 'child_process';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
@@ -16,6 +18,28 @@ export interface RunningOpencodeServer {
   readonly origin: string;
   readonly password: string;
   readonly child: ChildProcess;
+  readonly proxyServer?: http.Server;
+}
+
+export interface OpencodeModelEntry {
+  readonly providerID: string;
+  readonly modelID: string;
+  readonly visibility?: string;
+}
+
+export interface OpencodeModelStore {
+  readonly user: readonly OpencodeModelEntry[];
+  readonly recent: readonly OpencodeModelEntry[];
+  readonly favorite: readonly OpencodeModelEntry[];
+  readonly variant: Readonly<Record<string, string>>;
+}
+
+export interface ReadModelPreferencesOptions {
+  readonly userHome?: string | null;
+  readonly platform?: NodeJS.Platform;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly draftsDbPath?: string;
+  readonly cliModelPath?: string;
 }
 
 export interface EnsureServerOptions {
@@ -309,6 +333,396 @@ export async function addFileContext(baseUrl: string, password: string, sessionI
 }
 
 /**
+ * Reads OpenCode model preferences (`favorite`, `user`, `recent`, `variant`)
+ * from OpenCode Desktop's `drafts.sqlite` and CLI's `model.json` so the
+ * embedded web UI mirrors the user's configured favorite models.
+ */
+export function readOpencodeModelPreferences(
+  options: ReadModelPreferencesOptions = {},
+): OpencodeModelStore | null {
+  const userHome = options.userHome !== undefined ? options.userHome : os.homedir() || null;
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+
+  const draftsPath = options.draftsDbPath ?? defaultDesktopDraftsPath(userHome, platform, env);
+  const cliPath = options.cliModelPath ?? defaultCliModelJsonPath(userHome, env);
+
+  const desktop = draftsPath ? readSqliteModelState(draftsPath) : null;
+  const cli = cliPath ? readJsonModelFile(cliPath) : null;
+
+  if (!desktop && !cli) {
+    return null;
+  }
+
+  const merged: OpencodeModelStore = {
+    user: mergeModelEntries(desktop?.user, cli?.user),
+    recent: mergeModelEntries(desktop?.recent, cli?.recent),
+    favorite: mergeModelEntries(desktop?.favorite, cli?.favorite),
+    variant: { ...(cli?.variant ?? {}), ...(desktop?.variant ?? {}) },
+  };
+  if (
+    merged.user.length === 0 &&
+    merged.recent.length === 0 &&
+    merged.favorite.length === 0 &&
+    Object.keys(merged.variant).length === 0
+  ) {
+    return null;
+  }
+  return merged;
+}
+
+function defaultDesktopDraftsPath(
+  userHome: string | null,
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  if (platform === 'win32') {
+    const appData = env.APPDATA?.trim() || (userHome ? path.join(userHome, 'AppData', 'Roaming') : '');
+    return appData ? path.join(appData, 'ai.opencode.desktop', 'drafts.sqlite') : null;
+  }
+  if (!userHome) {
+    return null;
+  }
+  if (platform === 'darwin') {
+    return path.join(userHome, 'Library', 'Application Support', 'ai.opencode.desktop', 'drafts.sqlite');
+  }
+  const xdgConfig = env.XDG_CONFIG_HOME?.trim() || path.join(userHome, '.config');
+  return path.join(xdgConfig, 'ai.opencode.desktop', 'drafts.sqlite');
+}
+
+function defaultCliModelJsonPath(userHome: string | null, env: NodeJS.ProcessEnv): string | null {
+  const xdgState = env.XDG_STATE_HOME?.trim() || (userHome ? path.join(userHome, '.local', 'state') : '');
+  return xdgState ? path.join(xdgState, 'opencode', 'model.json') : null;
+}
+
+function normalizeModelEntry(raw: unknown): OpencodeModelEntry | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.providerID !== 'string' || !obj.providerID || typeof obj.modelID !== 'string' || !obj.modelID) {
+    return null;
+  }
+  return typeof obj.visibility === 'string'
+    ? { providerID: obj.providerID, modelID: obj.modelID, visibility: obj.visibility }
+    : { providerID: obj.providerID, modelID: obj.modelID };
+}
+
+function normalizeModelStore(raw: unknown): OpencodeModelStore | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const mapList = (v: unknown): OpencodeModelEntry[] =>
+    Array.isArray(v) ? v.map(normalizeModelEntry).filter((x): x is OpencodeModelEntry => x !== null) : [];
+  const variant: Record<string, string> = {};
+  if (obj.variant && typeof obj.variant === 'object' && !Array.isArray(obj.variant)) {
+    for (const [k, v] of Object.entries(obj.variant as Record<string, unknown>)) {
+      if (typeof v === 'string') {
+        variant[k] = v;
+      }
+    }
+  }
+  return {
+    user: mapList(obj.user),
+    recent: mapList(obj.recent),
+    favorite: mapList(obj.favorite),
+    variant,
+  };
+}
+
+function mergeModelEntries(
+  primary: readonly OpencodeModelEntry[] | undefined,
+  secondary: readonly OpencodeModelEntry[] | undefined,
+): OpencodeModelEntry[] {
+  const out: OpencodeModelEntry[] = [];
+  const seen = new Set<string>();
+  for (const list of [primary, secondary]) {
+    for (const item of list ?? []) {
+      const key = `${item.providerID}:${item.modelID}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+function readJsonModelFile(filePath: string): OpencodeModelStore | null {
+  try {
+    if (!fs.existsSync(filePath)) {
+      return null;
+    }
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+    return normalizeModelStore(raw);
+  } catch {
+    return null;
+  }
+}
+
+function readSqliteModelState(dbPath: string): OpencodeModelStore | null {
+  if (!fs.existsSync(dbPath)) {
+    return null;
+  }
+  const sql = "SELECT value FROM state WHERE name='opencode.global.dat' AND key='model' LIMIT 1;";
+  try {
+    const out = execFileSync('sqlite3', ['-readonly', dbPath, sql], {
+      encoding: 'utf8',
+      timeout: 1500,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (out) {
+      return normalizeModelStore(JSON.parse(out) as unknown);
+    }
+  } catch {
+    // Fall back to python3 sqlite3 if sqlite3 CLI is unavailable.
+  }
+  for (const py of ['python3', 'python']) {
+    try {
+      const out = execFileSync(
+        py,
+        [
+          '-c',
+          'import sqlite3, sys; c=sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True); r=c.execute("SELECT value FROM state WHERE name=? AND key=? LIMIT 1", ("opencode.global.dat","model")).fetchone(); print(r[0] if r else "")',
+          dbPath,
+        ],
+        { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] },
+      ).trim();
+      if (out) {
+        return normalizeModelStore(JSON.parse(out) as unknown);
+      }
+      return null;
+    } catch {
+      // Try next fallback.
+    }
+  }
+  return null;
+}
+
+export function buildModelSeedScriptBody(seed: OpencodeModelStore): string {
+  const safeJson = JSON.stringify(seed).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+  return (
+    `(function(){try{` +
+    `var k="opencode.global.dat:model",sk="opencode-san-seeded-model-v1",s=${safeJson};` +
+    `var prevSeed=null;try{prevSeed=JSON.parse(localStorage.getItem(sk)||"null");}catch{}` +
+    `var cur=null;try{cur=JSON.parse(localStorage.getItem(k)||"null");}catch{}` +
+    `if(!cur||typeof cur!=="object")cur={};` +
+    `function km(m){return m&&m.providerID&&m.modelID?m.providerID+":"+m.modelID:"";}` +
+    `function mergeList(a,b){var out=[],seen=new Set();` +
+    `for(var i=0;i<(a||[]).length;i++){var x=a[i],id=km(x);if(id&&!seen.has(id)){seen.add(id);out.push(x);}}` +
+    `for(var j=0;j<(b||[]).length;j++){var y=b[j],id2=km(y);if(id2&&!seen.has(id2)){seen.add(id2);out.push(y);}}` +
+    `return out;}` +
+    `var prevFavIds=new Set((prevSeed&&Array.isArray(prevSeed.favorite)?prevSeed.favorite:[]).map(km));` +
+    `var localOnlyFav=(Array.isArray(cur.favorite)?cur.favorite:[]).filter(function(m){var id=km(m);return id&&!prevFavIds.has(id);});` +
+    `var next={user:mergeList(s.user,cur.user),recent:mergeList(cur.recent,s.recent),favorite:mergeList(s.favorite,localOnlyFav),variant:Object.assign({},s.variant||{},cur.variant||{})};` +
+    `localStorage.setItem(k,JSON.stringify(next));` +
+    `localStorage.setItem(sk,JSON.stringify({favorite:s.favorite||[]}));` +
+    `}catch{}})();`
+  );
+}
+
+export function buildModelSeedScript(seed: OpencodeModelStore): string {
+  return `<script id="opencode-san-model-seed">${buildModelSeedScriptBody(seed)}</script>`;
+}
+
+export function computeScriptSha256(scriptBody: string): string {
+  return crypto.createHash('sha256').update(scriptBody, 'utf8').digest('base64');
+}
+
+export function addScriptSha256ToCsp(csp: string, scriptBody: string): string;
+export function addScriptSha256ToCsp(csp: string[], scriptBody: string): string[];
+export function addScriptSha256ToCsp(csp: string | string[], scriptBody: string): string | string[];
+export function addScriptSha256ToCsp(csp: string | string[], scriptBody: string): string | string[] {
+  const token = `'sha256-${computeScriptSha256(scriptBody)}'`;
+  const patchOne = (header: string): string => {
+    if (header.includes(token)) {
+      return header;
+    }
+    const directives = header
+      .split(';')
+      .map((d) => d.trim())
+      .filter(Boolean);
+    let patched = false;
+    const updated = directives.map((directive) => {
+      if (/^(script-src|script-src-elem)(\s|$)/i.test(directive)) {
+        patched = true;
+        return `${directive} ${token}`;
+      }
+      return directive;
+    });
+    if (!patched) {
+      updated.push(`script-src 'self' ${token}`);
+    }
+    return updated.join('; ');
+  };
+  return Array.isArray(csp) ? csp.map(patchOne) : patchOne(csp);
+}
+
+export function injectSeedIntoHtml(html: string, seed: OpencodeModelStore | null): string {
+  if (!seed) {
+    return html;
+  }
+  const match = /<head\b[^>]*>/i.exec(html);
+  if (!match) {
+    return html;
+  }
+  const pos = match.index + match[0].length;
+  return `${html.slice(0, pos)}${buildModelSeedScript(seed)}${html.slice(pos)}`;
+}
+
+/**
+ * Starts a lightweight loopback HTTP/WebSocket proxy in front of `opencode serve`
+ * that seeds `localStorage["opencode.global.dat:model"]` on HTML responses so
+ * OpenCode Desktop / CLI favorite models appear in the VS Code webview.
+ */
+export async function startOpencodeWebProxy(
+  upstreamOrigin: string,
+  getModelSeed: () => OpencodeModelStore | null = () => readOpencodeModelPreferences(),
+): Promise<{ readonly origin: string; readonly server: http.Server }> {
+  const upstream = new URL(upstreamOrigin);
+  const upstreamHost = upstream.host;
+  const upstreamPort = Number(upstream.port || (upstream.protocol === 'https:' ? 443 : 80));
+
+  const rewriteHeaders = (
+    raw: http.IncomingHttpHeaders,
+    proxyOrigin: string,
+    forceIdentityForHtml: boolean,
+  ): http.OutgoingHttpHeaders => {
+    const out: http.OutgoingHttpHeaders = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (v === undefined) {
+        continue;
+      }
+      const lower = k.toLowerCase();
+      if (lower === 'host') {
+        out[k] = upstreamHost;
+      } else if (lower === 'origin' && typeof v === 'string' && v === proxyOrigin) {
+        out[k] = upstream.origin;
+      } else if (lower === 'referer' && typeof v === 'string' && v.startsWith(proxyOrigin)) {
+        out[k] = upstream.origin + v.slice(proxyOrigin.length);
+      } else if (lower === 'accept-encoding' && forceIdentityForHtml) {
+        out[k] = 'identity';
+      } else {
+        out[k] = v;
+      }
+    }
+    if (forceIdentityForHtml) {
+      out['accept-encoding'] = 'identity';
+    }
+    return out;
+  };
+
+  let proxyOrigin = '';
+  const server = http.createServer((req, res) => {
+    const reqUrl = req.url || '/';
+    const accept = String(req.headers.accept ?? '');
+    const mayBeHtml =
+      (req.method === 'GET' || req.method === 'HEAD') &&
+      !reqUrl.startsWith('/api/') &&
+      !reqUrl.startsWith('/_assets/') &&
+      (accept.includes('text/html') || accept === '' || accept.includes('*/*'));
+    const headers = rewriteHeaders(req.headers, proxyOrigin, mayBeHtml);
+
+    const upstreamReq = http.request(
+      {
+        hostname: upstream.hostname,
+        port: upstreamPort,
+        method: req.method,
+        path: reqUrl,
+        headers,
+      },
+      (upstreamRes) => {
+        const contentType = String(upstreamRes.headers['content-type'] ?? '');
+        const contentEncoding = String(upstreamRes.headers['content-encoding'] ?? '').toLowerCase();
+        const isPlainHtml =
+          mayBeHtml &&
+          contentType.toLowerCase().includes('text/html') &&
+          (!contentEncoding || contentEncoding === 'identity');
+
+        if (!isPlainHtml) {
+          res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+          upstreamRes.pipe(res);
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        upstreamRes.on('data', (chunk: Buffer) => chunks.push(chunk));
+        upstreamRes.on('end', () => {
+          const html = Buffer.concat(chunks).toString('utf8');
+          const seed = getModelSeed();
+          const injected = injectSeedIntoHtml(html, seed);
+          const outHeaders: http.OutgoingHttpHeaders = { ...upstreamRes.headers };
+          delete outHeaders['content-length'];
+          delete outHeaders['content-encoding'];
+          delete outHeaders['transfer-encoding'];
+          outHeaders['cache-control'] = 'no-store';
+          const csp = outHeaders['content-security-policy'];
+          if (seed && injected !== html && csp !== undefined) {
+            outHeaders['content-security-policy'] = addScriptSha256ToCsp(
+              typeof csp === 'number' ? String(csp) : csp,
+              buildModelSeedScriptBody(seed),
+            );
+          }
+          const buf = Buffer.from(injected, 'utf8');
+          outHeaders['content-length'] = String(buf.length);
+          res.writeHead(upstreamRes.statusCode ?? 200, outHeaders);
+          res.end(req.method === 'HEAD' ? undefined : buf);
+        });
+      },
+    );
+    upstreamReq.on('error', (err) => {
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'text/plain' });
+      }
+      res.end(`OpenCode proxy error: ${err.message}`);
+    });
+    req.pipe(upstreamReq);
+  });
+
+  server.on('upgrade', (req, clientSocket, head) => {
+    const upstreamSocket = net.connect(upstreamPort, upstream.hostname, () => {
+      const headers = rewriteHeaders(req.headers, proxyOrigin, false);
+      const lines = [`${req.method ?? 'GET'} ${req.url ?? '/'} HTTP/${req.httpVersion}`];
+      for (const [k, v] of Object.entries(headers)) {
+        if (Array.isArray(v)) {
+          for (const item of v) {
+            lines.push(`${k}: ${item}`);
+          }
+        } else if (v !== undefined) {
+          lines.push(`${k}: ${String(v)}`);
+        }
+      }
+      lines.push('', '');
+      upstreamSocket.write(lines.join('\r\n'));
+      if (head.length > 0) {
+        upstreamSocket.write(head);
+      }
+      upstreamSocket.pipe(clientSocket);
+      clientSocket.pipe(upstreamSocket);
+    });
+    const abortBoth = () => {
+      upstreamSocket.destroy();
+      clientSocket.destroy();
+    };
+    upstreamSocket.on('error', abortBoth);
+    clientSocket.on('error', abortBoth);
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.removeListener('error', reject);
+      const addr = server.address() as net.AddressInfo;
+      proxyOrigin = `http://127.0.0.1:${addr.port}`;
+      resolve();
+    });
+  });
+
+  return { origin: proxyOrigin, server };
+}
+
+/**
  * Starts and reuses one `opencode serve` per project root. Servers are shut
  * down when the extension host disposes this manager.
  */
@@ -337,7 +751,6 @@ export class OpencodeServerManager {
 
   private async startServer(root: string, options: EnsureServerOptions): Promise<{ origin: string; password: string }> {
     const port = await getFreePort();
-    const origin = `http://127.0.0.1:${port}`;
     options.onProgress?.(`Starting OpenCode server for ${path.basename(root)}...`);
     const child = spawn(
       options.executable,
@@ -366,8 +779,9 @@ export class OpencodeServerManager {
         if (url && password && (await probeServer(url, password))) {
           child.removeAllListeners('error');
           child.removeAllListeners('exit');
-          this.servers.set(root, { origin: url, password, child });
-          return { origin: url, password };
+          const proxy = await startOpencodeWebProxy(url);
+          this.servers.set(root, { origin: proxy.origin, password, child, proxyServer: proxy.server });
+          return { origin: proxy.origin, password };
         }
         if (Date.now() >= deadline) {
           throw new Error(
@@ -398,6 +812,12 @@ export class OpencodeServerManager {
     const entry = this.servers.get(rootDir);
     this.servers.delete(rootDir);
     if (entry) {
+      try {
+        entry.proxyServer?.closeAllConnections?.();
+        entry.proxyServer?.close();
+      } catch {
+        // Ignore proxy close failures.
+      }
       try {
         entry.child.kill();
       } catch {
