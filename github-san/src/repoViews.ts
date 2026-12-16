@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { buildGitRevUriParts, GIT_REV_SCHEME, parseGitRevQuery } from './diffPathSupport';
+import { ChangeFileRef, orderRepoFilesLikeTree } from './diffNavSupport';
 import {
   inspectRepoCommitState,
   pushRepoAndSubmodules,
@@ -261,11 +262,15 @@ export class RepoScopeController implements vscode.Disposable {
   private refreshTimer: NodeJS.Timeout | null = null;
   private refreshing = false;
   private refreshPending = false;
+  private commitInFlight = false;
   private lastSuggestedMessage = '';
   private currentMessage = '';
   private lastCommitEntries: Array<{ label: string; files: number }> = [];
   private lastChangesPayload: {
-    repos: unknown[];
+    repos: Array<{
+      repoRoot: string;
+      files: Array<{ path: string }>;
+    }>;
     scopeLabel: string;
     suggestion: string;
     emptyText: string;
@@ -542,6 +547,17 @@ export class RepoScopeController implements vscode.Disposable {
     }
   }
 
+  /** Ordered changed files currently visible in the Changes view. */
+  getOrderedChangedFiles(): ChangeFileRef[] {
+    if (this.lastChangesPayload) {
+      return orderRepoFilesLikeTree(this.lastChangesPayload.repos);
+    }
+    const repos = this.reposUnderScope()
+      .map((repoRoot) => ({ repoRoot, files: this.statuses.get(repoRoot)?.files ?? [] }))
+      .filter((r) => r.files.length > 0);
+    return orderRepoFilesLikeTree(repos);
+  }
+
   private repoLabel(repoRoot: string): string {
     const ws = workspaceOf(repoRoot, this.workspaceRoots);
     if (ws) {
@@ -554,7 +570,7 @@ export class RepoScopeController implements vscode.Disposable {
     return repoRoot;
   }
 
-  async openChange(repoRoot: string, relPath: string): Promise<void> {
+  async openChange(repoRoot: string, relPath: string, preview = true): Promise<void> {
     const absPath = path.join(repoRoot, ...relPath.split('/'));
     let head = '';
     try {
@@ -579,7 +595,7 @@ export class RepoScopeController implements vscode.Disposable {
       leftUri,
       rightUri,
       `${base} (HEAD ↔ working tree)`,
-      { preview: true },
+      { preview },
     );
   }
 
@@ -603,6 +619,19 @@ export class RepoScopeController implements vscode.Disposable {
 
   /** Commit (and optionally push) every repo under the scope with work to do. */
   async commitScope(push: boolean, messageOverride?: string): Promise<void> {
+    if (this.commitInFlight) {
+      vscode.window.showInformationMessage('Commit / Push is already in progress.');
+      return;
+    }
+    this.commitInFlight = true;
+    try {
+      await this.runCommitScope(push, messageOverride);
+    } finally {
+      this.commitInFlight = false;
+    }
+  }
+
+  private async runCommitScope(push: boolean, messageOverride?: string): Promise<void> {
     const underScope = this.reposUnderScope();
     const dirty = underScope.filter((r) => (this.statuses.get(r)?.files.length ?? 0) > 0);
     const pushable = underScope.filter((r) => {

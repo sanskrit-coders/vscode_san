@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.19.5
+
+- **Locate view:** Pinned the filter input bar (`#bar`) at the top of the panel so it remains visible while scrolling through the matches list (`#rows`), and reset list scroll to top when new search results arrive.
+- **Diff navigation (`Alt+D` / `Shift+Alt+D`):** Added `githubSan.nextChange` and `githubSan.prevChange` — instead of wrapping back to the first change at the last hunk of a file, advancing past the last change opens the next changed file (across Github-san Changes, Git History commits, and built-in Git SCM diffs) and jumps to its first change (stopping at the last file rather than wrapping).
+- **Resilient concurrent pushes:** Guarded scope-wide Commit / Commit & Push against duplicate in-flight runs, and added `cannot lock ref` recovery to `git push` so a concurrent ref-lock race when our exact `HEAD` already landed on the remote resolves cleanly instead of reporting a spurious failure (or rebases and retries once if another commit moved the remote ahead).
+
 ## 1.19.4
 
 - **Locate view:** Space-separated terms now match all files and folders where those terms occur in sequence (e.g. `notes Atreya` matches `.*notes.*Atreya`, using ordered same-segment, cross-segment, and per-term glob probes).

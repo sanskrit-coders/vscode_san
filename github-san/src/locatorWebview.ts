@@ -340,8 +340,10 @@ function escapeHtml(text: string): string {
 }
 
 const LOCATOR_CSS = [
-  'body { padding: 0 8px 8px 8px; }',
-  '#bar { display: flex; gap: 4px; margin-top: 8px; align-items: center; }',
+  'html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; }',
+  'body { display: flex; flex-direction: column; box-sizing: border-box; padding: 0; }',
+  '#bar { flex: 0 0 auto; display: flex; gap: 4px; padding: 8px 8px 4px 8px; align-items: center; }',
+  '#rows { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 8px 8px 8px; }',
   '#q { flex: 1 1 auto; min-width: 0; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px; padding: 4px 6px; font-size: 13px; }',
   '#q:focus { outline: 1px solid var(--vscode-focusBorder); }',
   '#rx { flex: 0 0 auto; background: transparent; color: var(--vscode-descriptionForeground); border: 1px solid transparent; border-radius: 2px; padding: 3px 7px; font-size: 12px; cursor: pointer; }',
@@ -378,6 +380,7 @@ export function locatorViewHtml(nonce: string, cspSource: string): string {
     'function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}' +
     'function render(hint){' +
     'const box=document.getElementById("rows");' +
+    'box.scrollTop=0;' +
     'if(!ROWS.length){box.innerHTML="<div id=\\"hint\\">"+esc(hint||"Type to locate a file or folder — space-separated terms match in sequence (e.g. notes Atreya), Enter jumps to the first match, clicking opens a preview. Use /pattern/ or /pattern/flags for regex.")+"</div>";return;}' +
     'let h="";' +
     'for(const r of ROWS){const dir=r.kind==="dir";h+="<div class=\\"row file"+(dir?" dir":"")+"\\" data-fs=\\""+esc(r.fsPath)+"\\" data-kind=\\""+esc(r.kind||"file")+"\\" title=\\""+esc((dir?"Folder ":"")+r.fsPath)+"\\"><span class=\\"lbl\\">"+esc(r.label)+"</span><span class=\\"meta\\">"+esc(r.detail)+"</span></div>";}' +

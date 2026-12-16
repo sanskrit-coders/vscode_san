@@ -7,11 +7,13 @@ import { runGitWithOptions } from '../gitHubUrlResolver';
 import {
   discoverSubmodulesBottomUp,
   enableGlobalRecurseSubmodules,
+  executePushWithLockRecovery,
   fetchAndIntegrateRemote,
   getEffectivePushRecurseSubmodules,
   hasFailures,
   hasTrackedWorkingTreeChanges,
   installPrePushHook,
+  isRefLockRaceError,
   pushPendingSubmodules,
   pushSubmodulesAndRepo,
   recordSubmodulePointers,
@@ -546,6 +548,102 @@ test('pushSubmodulesAndRepo integrates diverged super and submodule before pushi
       fs.readFileSync(path.join(subWork, 's.md'), 'utf8'),
       's REMOTE\ns two\ns LOCAL\n',
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('executePushWithLockRecovery treats already-landed HEAD on cannot-lock-ref as success and retries real races', async () => {
+  assert.equal(isRefLockRaceError("error: cannot lock ref 'refs/heads/content': is at abc but expected def"), true);
+  assert.equal(isRefLockRaceError('Permission denied (publickey).'), false);
+
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-lock-race-'));
+  try {
+    const env = await makeIsolatedGitEnv(root);
+    const { bare, work } = await initPushablePair(root, env, 'note.md');
+
+    // Case 1: another push already landed our exact HEAD, so the remote
+    // rejects with `cannot lock ref ... is at <HEAD> but expected <OLD>`.
+    const oldHead = await gitSuccess(work, env, 'rev-parse', 'HEAD');
+    fs.writeFileSync(path.join(work, 'note.md'), 'local commit\n', 'utf8');
+    await gitSuccess(work, env, 'commit', '-am', 'local commit');
+    const localHead = await gitSuccess(work, env, 'rev-parse', 'HEAD');
+
+    const shimDir = path.join(root, 'shim-bin');
+    fs.mkdirSync(shimDir, { recursive: true });
+    const realGit = '/usr/bin/git';
+    const raceFlag = path.join(root, 'race-fired');
+    const gitShim = path.join(shimDir, 'git');
+    fs.writeFileSync(
+      gitShim,
+      [
+        '#!/usr/bin/env sh',
+        `if [ "$3" = "push" ] && [ ! -f "${raceFlag}" ]; then`,
+        `  touch "${raceFlag}"`,
+        `  "${realGit}" -C "$2" push origin main >/dev/null 2>&1`,
+        `  "${realGit}" -C "$2" update-ref refs/remotes/origin/main "${oldHead}"`,
+        `  echo "To ${bare}" >&2`,
+        `  echo " ! [remote rejected] main -> main (cannot lock ref 'refs/heads/main': is at ${localHead} but expected ${oldHead})" >&2`,
+        '  exit 1',
+        'fi',
+        `exec "${realGit}" "$@"`,
+      ].join('\n'),
+      'utf8',
+    );
+    fs.chmodSync(gitShim, 0o755);
+
+    const shimEnv = { ...env, PATH: `${shimDir}:${env.PATH ?? process.env.PATH ?? ''}` };
+    const res1 = await executePushWithLockRecovery(work, ['push'], { env: shimEnv });
+    assert.equal(res1.exitCode, 0, res1.stderr);
+    assert.equal(
+      await gitSuccess(work, env, 'rev-parse', 'HEAD'),
+      await gitSuccess(bare, env, 'rev-parse', 'main'),
+    );
+    assert.equal(await gitSuccess(work, env, 'rev-list', '--count', '@{u}..HEAD'), '0');
+
+    // Case 2: a concurrent push moved remote ahead with a different commit
+    // during the push window (`cannot lock ref`), so recovery rebases and
+    // retries once cleanly.
+    const otherHead = await (async () => {
+      const other = path.join(root, 'other-race');
+      await gitSuccess(root, env, 'clone', bare, other);
+      await gitSuccess(other, env, 'checkout', '-B', 'main');
+      fs.writeFileSync(path.join(other, 'note.md'), 'remote line\nlocal commit\n', 'utf8');
+      await gitSuccess(other, env, 'commit', '-am', 'other commit');
+      return gitSuccess(other, env, 'rev-parse', 'HEAD');
+    })();
+    fs.writeFileSync(path.join(work, 'note.md'), 'local commit\nlocal line 2\n', 'utf8');
+    await gitSuccess(work, env, 'commit', '-am', 'local commit 2');
+    const localHead2 = await gitSuccess(work, env, 'rev-parse', 'HEAD');
+
+    const raceFlag2 = path.join(root, 'race-fired-2');
+    fs.writeFileSync(
+      gitShim,
+      [
+        '#!/usr/bin/env sh',
+        `if [ "$3" = "push" ] && [ ! -f "${raceFlag2}" ]; then`,
+        `  touch "${raceFlag2}"`,
+        `  "${realGit}" -C "${path.join(root, 'other-race')}" push origin main >/dev/null 2>&1`,
+        `  echo "To ${bare}" >&2`,
+        `  echo " ! [remote rejected] main -> main (cannot lock ref 'refs/heads/main': is at ${otherHead} but expected ${localHead})" >&2`,
+        '  exit 1',
+        'fi',
+        `exec "${realGit}" "$@"`,
+      ].join('\n'),
+      'utf8',
+    );
+    fs.chmodSync(gitShim, 0o755);
+
+    const res2 = await executePushWithLockRecovery(work, ['push'], { env: shimEnv });
+    assert.equal(res2.exitCode, 0, res2.stderr);
+    assert.notEqual(await gitSuccess(work, env, 'rev-parse', 'HEAD'), localHead2);
+    assert.equal(
+      await gitSuccess(work, env, 'rev-parse', 'HEAD'),
+      await gitSuccess(bare, env, 'rev-parse', 'main'),
+    );
+    const log = await gitSuccess(work, env, 'log', '--format=%s');
+    assert.match(log, /local commit 2/);
+    assert.match(log, /other commit/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

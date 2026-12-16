@@ -691,7 +691,22 @@ export async function pushPendingSubmodules(
     const pushWatcher = startCancelWatcher(options.isCancelled);
     let pushRes;
     try {
-      pushRes = await executeSubmodulePush(submodule.root, plan, options.env, pushWatcher.signal);
+      pushRes = await executeSubmodulePush(
+        submodule.root,
+        plan,
+        {
+          remoteName: plan.remoteName ?? null,
+          branchName: plan.branchName ?? null,
+          onProgress: options.onProgress,
+          isCancelled: options.isCancelled,
+          env: options.env,
+        },
+        pushWatcher.signal,
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      failedSubmodules[submodule.relativePath] = detail;
+      break;
     } finally {
       pushWatcher.stop();
     }
@@ -747,7 +762,24 @@ export async function pushSubmodulesAndRepo(
   const parentWatcher = startCancelWatcher(options.isCancelled);
   let parentPush;
   try {
-    parentPush = await runGitPush(repoRoot, ['push'], options.env, parentWatcher.signal);
+    parentPush = await executePushWithLockRecovery(
+      repoRoot,
+      ['push'],
+      {
+        onProgress: options.onProgress,
+        isCancelled: options.isCancelled,
+        env: options.env,
+      },
+      parentWatcher.signal,
+    );
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return {
+      pushedSubmodules: subResult.pushedSubmodules,
+      skippedDetachedSubmodules: subResult.skippedDetachedSubmodules,
+      failedSubmodules: { ...subResult.failedSubmodules, '.': detail },
+      skippedBecauseConfigured: subResult.skippedBecauseConfigured,
+    };
   } finally {
     parentWatcher.stop();
   }
@@ -1000,13 +1032,85 @@ async function computePushPlan(
 function executeSubmodulePush(
   subRoot: string,
   plan: PushPlan,
-  env?: NodeJS.ProcessEnv,
+  options: IntegrateRemoteOptions,
   signal?: AbortSignal,
 ): Promise<CommandResult> {
   if (plan.state === 'NEEDS_PUSH_SET_UPSTREAM' && plan.remoteName && plan.branchName) {
-    return runGitPush(subRoot, ['push', '-u', plan.remoteName, plan.branchName], env, signal);
+    return executePushWithLockRecovery(
+      subRoot,
+      ['push', '-u', plan.remoteName, plan.branchName],
+      options,
+      signal,
+    );
   }
-  return runGitPush(subRoot, ['push'], env, signal);
+  return executePushWithLockRecovery(subRoot, ['push'], options, signal);
+}
+
+/** True when `git push` failed due to a concurrent remote ref-lock race. */
+export function isRefLockRaceError(output: string): boolean {
+  return /cannot lock ref/i.test(output);
+}
+
+async function isBranchAheadOfRemote(
+  repoRoot: string,
+  remoteName?: string | null,
+  branchName?: string | null,
+  env?: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const upstreamRes = await runGitQuery(
+    repoRoot,
+    ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'],
+    env,
+  );
+  if (upstreamRes.exitCode === 0 && upstreamRes.stdout.trim()) {
+    return (await countAheadCommits(repoRoot, upstreamRes.stdout.trim(), env)) > 0;
+  }
+  if (remoteName && branchName) {
+    const remoteRef = `refs/remotes/${remoteName}/${branchName}`;
+    await runGitWithOptions(
+      repoRoot,
+      ['fetch', remoteName, `refs/heads/${branchName}:${remoteRef}`],
+      { timeoutMs: GIT_FETCH_TIMEOUT_MS, env },
+    );
+    const refCheck = await runGitQuery(repoRoot, ['show-ref', '--verify', '--quiet', remoteRef], env);
+    if (refCheck.exitCode === 0) {
+      return (await countAheadCommits(repoRoot, `${remoteName}/${branchName}`, env)) > 0;
+    }
+  }
+  return true;
+}
+
+/**
+ * Runs `git push`, and if the remote rejects with a concurrent `cannot lock ref`
+ * race, fetches/integrates the remote branch: if our HEAD is already on the
+ * remote (another push landed it first), returns success instead of a spurious
+ * failure; otherwise retries the push once.
+ */
+export async function executePushWithLockRecovery(
+  repoRoot: string,
+  pushArgs: readonly string[],
+  options: IntegrateRemoteOptions = {},
+  signal?: AbortSignal,
+): Promise<CommandResult> {
+  const first = await runGitPush(repoRoot, pushArgs, options.env, signal);
+  if (first.exitCode === 0) {
+    return first;
+  }
+  const detail = [first.stderr.trim(), first.stdout.trim()].filter(Boolean).join(' ');
+  if (!isRefLockRaceError(detail) || options.isCancelled?.()) {
+    return first;
+  }
+  await fetchAndIntegrateRemote(repoRoot, options);
+  const stillAhead = await isBranchAheadOfRemote(
+    repoRoot,
+    options.remoteName,
+    options.branchName,
+    options.env,
+  );
+  if (!stillAhead) {
+    return { exitCode: 0, stdout: first.stdout, stderr: '' };
+  }
+  return runGitPush(repoRoot, pushArgs, options.env, signal);
 }
 
 async function countAheadCommits(

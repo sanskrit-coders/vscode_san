@@ -8,7 +8,13 @@ import {
   toLineRange,
 } from './actionSupport';
 import { commitAndPushRepo, inspectRepoCommitState } from './commitPushSupport';
-import { resolveDiffSourcePath } from './diffPathSupport';
+import {
+  didCursorWrapOrStay,
+  findAdjacentItem,
+  firstDifferingLine,
+  isFirstLineChanged,
+} from './diffNavSupport';
+import { parseGitRevQuery, resolveDiffSourcePath } from './diffPathSupport';
 import {
   DiffPlan,
   launchOrReuseDiffSan,
@@ -282,6 +288,12 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand('githubSan.historyPrevHunk', async () => {
       await handleHistoryHunkNav('prev');
+    }),
+    vscode.commands.registerCommand('githubSan.nextChange', async () => {
+      await handleDiffChangeNav(1);
+    }),
+    vscode.commands.registerCommand('githubSan.prevChange', async () => {
+      await handleDiffChangeNav(-1);
     }),
     vscode.commands.registerCommand('githubSan.setRepoScope', async (node?: { fsPath?: string }) => {
       if (!repoScopeController) {
@@ -727,14 +739,260 @@ async function advanceHistoryFile(tab: vscode.Tab, key: string, dir: 1 | -1): Pr
   );
   await historyController?.revealFile(entry.repoRoot, entry.hash, target.path);
   if (dir > 0) {
-    // Cursor starts above all hunks, so one step lands on the first hunk.
-    await vscode.commands.executeCommand('workbench.action.compareEditor.nextChange');
+    await landOnFirstChange();
   } else {
     // Step through every hunk to land on the last one (bounded for huge diffs).
     const hunks = await countDiffHunks(entry.repoRoot, entry.hash, target.path).catch(() => 0);
     const steps = Math.min(Math.max(hunks, 0), MAX_LANDING_STEPS);
     for (let i = 0; i < steps; i++) {
       await vscode.commands.executeCommand('workbench.action.compareEditor.nextChange');
+    }
+  }
+}
+
+interface ScmChangeLike {
+  readonly uri: vscode.Uri;
+  readonly originalUri?: vscode.Uri;
+}
+
+interface ScmRepoLike {
+  readonly state: {
+    readonly workingTreeChanges: readonly ScmChangeLike[];
+    readonly indexChanges: readonly ScmChangeLike[];
+    readonly mergeChanges: readonly ScmChangeLike[];
+  };
+}
+
+interface ScmGitApiLike {
+  getRepository?(uri: vscode.Uri): ScmRepoLike | null | undefined;
+}
+
+async function landOnFirstChange(): Promise<void> {
+  const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+  const input = tab?.input;
+  if (!(input instanceof vscode.TabInputTextDiff)) {
+    await vscode.commands.executeCommand('workbench.action.compareEditor.nextChange');
+    return;
+  }
+  const [origDoc, modDoc] = await Promise.all([
+    vscode.workspace.openTextDocument(input.original),
+    vscode.workspace.openTextDocument(input.modified),
+  ]);
+  const origText = origDoc.getText();
+  const modText = modDoc.getText();
+  const editor = vscode.window.activeTextEditor;
+  const pos0 = new vscode.Position(0, 0);
+  if (editor) {
+    editor.selection = new vscode.Selection(pos0, pos0);
+  }
+  if (isFirstLineChanged(origText, modText)) {
+    editor?.revealRange(new vscode.Range(pos0, pos0), vscode.TextEditorRevealType.InCenter);
+    return;
+  }
+  const firstDiff = firstDifferingLine(origText, modText);
+  if (firstDiff === null) {
+    return;
+  }
+  await vscode.commands.executeCommand('workbench.action.compareEditor.nextChange');
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const cur = vscode.window.activeTextEditor;
+    if (cur && cur.selection.active.line > 0) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    await vscode.commands.executeCommand('workbench.action.compareEditor.nextChange');
+  }
+  const finalEditor = vscode.window.activeTextEditor;
+  if (finalEditor && finalEditor.selection.active.line === 0) {
+    const targetPos = new vscode.Position(
+      Math.min(firstDiff, Math.max(finalEditor.document.lineCount - 1, 0)),
+      0,
+    );
+    finalEditor.selection = new vscode.Selection(targetPos, targetPos);
+    finalEditor.revealRange(new vscode.Range(targetPos, targetPos), vscode.TextEditorRevealType.InCenter);
+  }
+}
+
+async function landOnLastChange(): Promise<void> {
+  const editor = vscode.window.activeTextEditor;
+  if (editor) {
+    const pos0 = new vscode.Position(0, 0);
+    editor.selection = new vscode.Selection(pos0, pos0);
+  }
+  await vscode.commands.executeCommand('workbench.action.compareEditor.previousChange');
+  const cur = vscode.window.activeTextEditor;
+  if (cur && cur.selection.active.line === 0) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await vscode.commands.executeCommand('workbench.action.compareEditor.previousChange');
+      if (vscode.window.activeTextEditor && vscode.window.activeTextEditor.selection.active.line > 0) {
+        return;
+      }
+    }
+  }
+}
+
+async function closeTabIfReplacedCleanly(tab: vscode.Tab, keepPreview: boolean): Promise<void> {
+  if (keepPreview || tab.isDirty) {
+    return;
+  }
+  if (tab.group.tabs.includes(tab)) {
+    await vscode.window.tabGroups.close(tab, true);
+  }
+}
+
+async function findAdjacentScmChange(
+  input: vscode.TabInputTextDiff,
+  dir: 1 | -1,
+): Promise<{ handled: boolean; target: ScmChangeLike | null }> {
+  if (input.original.scheme !== 'git' || input.modified.scheme !== 'file') {
+    return { handled: false, target: null };
+  }
+  const gitExtension = vscode.extensions.getExtension<{
+    getAPI?: (version: number) => ScmGitApiLike | undefined | null;
+  }>('vscode.git');
+  if (!gitExtension) {
+    return { handled: false, target: null };
+  }
+  const api = gitExtension.isActive
+    ? gitExtension.exports?.getAPI?.(1)
+    : (await gitExtension.activate())?.getAPI?.(1);
+  const repo = api?.getRepository?.(input.modified);
+  if (!repo) {
+    return { handled: false, target: null };
+  }
+  const targetFsPath = path.resolve(input.modified.fsPath);
+  const preferIndex = /HEAD|~/.test(input.original.query);
+  const lists = preferIndex
+    ? [repo.state.indexChanges, repo.state.workingTreeChanges, repo.state.mergeChanges]
+    : [repo.state.workingTreeChanges, repo.state.indexChanges, repo.state.mergeChanges];
+  for (const list of lists) {
+    const idx = list.findIndex((c) => path.resolve(c.uri.fsPath) === targetFsPath);
+    if (idx >= 0) {
+      return { handled: true, target: findAdjacentItem(list, idx, dir) };
+    }
+  }
+  return { handled: false, target: null };
+}
+
+async function handleDiffChangeNav(dir: 1 | -1): Promise<void> {
+  const builtin =
+    dir > 0
+      ? 'workbench.action.compareEditor.nextChange'
+      : 'workbench.action.compareEditor.previousChange';
+  const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+  const input = tab?.input;
+  if (!tab || !(input instanceof vscode.TabInputTextDiff)) {
+    await vscode.commands.executeCommand(builtin);
+    return;
+  }
+
+  const editorBefore = vscode.window.activeTextEditor;
+  const beforeUri = editorBefore?.document.uri.toString();
+  const beforeSelection = editorBefore?.selection;
+
+  await vscode.commands.executeCommand(builtin);
+
+  const editorAfter = vscode.window.activeTextEditor;
+  const afterUri = editorAfter?.document.uri.toString();
+  const afterLine = editorAfter?.selection.active.line;
+
+  if (!didCursorWrapOrStay(beforeUri, beforeSelection?.active.line, afterUri, afterLine, dir)) {
+    return;
+  }
+
+  const restoreAtBoundary = (msg: string): void => {
+    if (editorBefore && beforeSelection) {
+      editorBefore.selection = beforeSelection;
+      editorBefore.revealRange(beforeSelection, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
+    }
+    vscode.window.setStatusBarMessage(msg, 2500);
+  };
+
+  // 1. Git History commit diff: step across the commit's changed files.
+  const histFound = activeHistoryDiffTab();
+  if (histFound && historyDiffRegistry.has(histFound.key)) {
+    const entry = historyDiffRegistry.get(histFound.key)!;
+    const idx = entry.files.findIndex((f) => f.path === entry.relPath);
+    const target = findAdjacentItem(entry.files, idx, dir);
+    if (!target) {
+      restoreAtBoundary(
+        dir > 0
+          ? `Github-san: Already at the last change of the last file in ${entry.shortHash}.`
+          : `Github-san: Already at the first change of the first file in ${entry.shortHash}.`,
+      );
+      return;
+    }
+    await advanceHistoryFile(histFound.tab, histFound.key, dir);
+    return;
+  }
+
+  // 2. Github-san Changes view diff (or matching file in the Changes list).
+  const orderedChanges = repoScopeController?.getOrderedChangedFiles() ?? [];
+  if (orderedChanges.length > 0) {
+    const revParams = parseGitRevQuery(input.original.query);
+    let idx = -1;
+    if (revParams) {
+      const targetRoot = path.resolve(revParams.repoRoot);
+      idx = orderedChanges.findIndex(
+        (c) => path.resolve(c.repoRoot) === targetRoot && c.relPath === revParams.relPath,
+      );
+    } else if (input.modified.scheme === 'file') {
+      const targetPath = path.resolve(input.modified.fsPath);
+      idx = orderedChanges.findIndex(
+        (c) => path.resolve(path.join(c.repoRoot, ...c.relPath.split('/'))) === targetPath,
+      );
+    }
+    if (idx >= 0) {
+      const target = findAdjacentItem(orderedChanges, idx, dir);
+      if (!target) {
+        restoreAtBoundary(
+          dir > 0
+            ? 'Github-san: Already at the last change of the last file.'
+            : 'Github-san: Already at the first change of the first file.',
+        );
+        return;
+      }
+      const keepPreview = tab.isPreview;
+      await repoScopeController!.openChange(target.repoRoot, target.relPath, keepPreview);
+      await closeTabIfReplacedCleanly(tab, keepPreview);
+      if (dir > 0) {
+        await landOnFirstChange();
+      } else {
+        await landOnLastChange();
+      }
+      return;
+    }
+  }
+
+  // 3. Built-in VS Code Git SCM diff (`git:` scheme vs working tree file).
+  const scm = await findAdjacentScmChange(input, dir);
+  if (scm.handled) {
+    if (!scm.target) {
+      restoreAtBoundary(
+        dir > 0
+          ? 'Github-san: Already at the last change of the last file.'
+          : 'Github-san: Already at the first change of the first file.',
+      );
+      return;
+    }
+    const keepPreview = tab.isPreview;
+    if (scm.target.originalUri) {
+      await vscode.commands.executeCommand(
+        'vscode.diff',
+        scm.target.originalUri,
+        scm.target.uri,
+        path.basename(scm.target.uri.fsPath),
+        { preview: keepPreview },
+      );
+    } else {
+      await vscode.commands.executeCommand('git.openChange', scm.target.uri);
+    }
+    await closeTabIfReplacedCleanly(tab, keepPreview);
+    if (dir > 0) {
+      await landOnFirstChange();
+    } else {
+      await landOnLastChange();
     }
   }
 }

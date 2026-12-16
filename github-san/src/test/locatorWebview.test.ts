@@ -173,6 +173,49 @@ test('locatorViewHtml renders an inline filter box with a regex toggle', () => {
   assert.match(html, /id="rx"/);
 });
 
+test('locatorViewHtml pins the locate bar while scrolling matches and resets scroll on new results', () => {
+  const html = locatorViewHtml('nonce123', 'csp-src');
+  assert.match(html, /html, body \{ height: 100%; margin: 0; padding: 0; overflow: hidden; \}/);
+  assert.match(html, /body \{ display: flex; flex-direction: column;/);
+  assert.match(html, /#bar \{ flex: 0 0 auto;/);
+  assert.match(html, /#rows \{ flex: 1 1 auto; min-height: 0; overflow-y: auto;/);
+
+  const start = html.indexOf('<script nonce="nonce123">') + '<script nonce="nonce123">'.length;
+  const end = html.lastIndexOf('</script>');
+  const script = html.slice(start, end);
+  const els: Record<string, any> = {};
+  const winListeners: Record<string, Array<(ev?: unknown) => void>> = {};
+  const makeEl = (): any => ({
+    innerHTML: '',
+    value: '',
+    scrollTop: 0,
+    listeners: {} as Record<string, Array<(ev?: unknown) => void>>,
+    classList: { toggle: () => undefined },
+    addEventListener(event: string, fn: (ev?: unknown) => void) {
+      (this.listeners[event] = this.listeners[event] || []).push(fn);
+    },
+    focus: () => undefined,
+    select: () => undefined,
+  });
+  const runner = new Function(
+    'document',
+    'window',
+    'acquireVsCodeApi',
+    script,
+  );
+  runner(
+    { getElementById: (id: string) => (els[id] = els[id] || makeEl()) },
+    { addEventListener: (event: string, fn: (ev?: unknown) => void) => (winListeners[event] = winListeners[event] || []).push(fn) },
+    () => ({ postMessage: () => undefined }),
+  );
+  els.rows.scrollTop = 240;
+  for (const fn of winListeners.message ?? []) {
+    fn({ data: { cmd: 'data', rows: [{ fsPath: '/ws/a.md', label: 'a.md', detail: '.', kind: 'file' }] } });
+  }
+  assert.equal(els.rows.scrollTop, 0);
+  assert.match(els.rows.innerHTML, /a\.md/);
+});
+
 function loadPackageJson(): any {
   const pkgPath = path.resolve(__dirname, '..', '..', 'package.json');
   return JSON.parse(fs.readFileSync(pkgPath, 'utf8'));

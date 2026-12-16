@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { runGitWithOptions } from './gitHubUrlResolver';
 import {
+  executePushWithLockRecovery,
   fetchAndIntegrateRemote,
   formatFailureSummary,
   hasFailures,
@@ -13,7 +14,6 @@ import {
 
 const GIT_QUERY_TIMEOUT_MS = 15_000;
 const GIT_COMMIT_TIMEOUT_MS = 30_000;
-const GIT_PUSH_TIMEOUT_MS = 180_000;
 
 export interface RepoCommitState {
   readonly hasStaged: boolean;
@@ -246,10 +246,17 @@ export async function pushRepoAndSubmodules(
     const pushWatcher = startCancelWatcher(options.isCancelled);
     let pushRes;
     try {
-      pushRes = await runGitWithOptions(
+      pushRes = await executePushWithLockRecovery(
         repoRoot,
         ['push', '-u', remoteName, state.currentBranch],
-        { timeoutMs: GIT_PUSH_TIMEOUT_MS, env: options.env, signal: pushWatcher.signal },
+        {
+          remoteName,
+          branchName: state.currentBranch,
+          onProgress: options.onProgress,
+          isCancelled: options.isCancelled,
+          env: options.env,
+        },
+        pushWatcher.signal,
       );
     } finally {
       pushWatcher.stop();
