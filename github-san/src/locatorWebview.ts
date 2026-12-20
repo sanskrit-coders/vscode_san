@@ -19,6 +19,20 @@ export function escapeGlobLiteral(value: string): string {
   return value.replace(/([\\*?\[\]{},!+@()|])/g, '\\$&');
 }
 
+/**
+ * Like {@link escapeGlobLiteral}, but every ASCII letter becomes a
+ * character class (`a` -> `[aA]`) so the probe matches any casing.
+ * `workspace.findFiles` glob matching is case-sensitive, so plain probes
+ * never recall differently-cased paths (e.g. `ahindra` missing `ahIndra/`).
+ */
+export function escapeGlobInsensitiveLiteral(value: string): string {
+  let out = '';
+  for (const ch of value) {
+    out += /^[a-zA-Z]$/.test(ch) ? `[${ch.toLowerCase()}${ch.toUpperCase()}]` : escapeGlobLiteral(ch);
+  }
+  return out;
+}
+
 export function toSlashes(fsPath: string): string {
   return fsPath.replace(/\\/g, '/');
 }
@@ -221,10 +235,10 @@ export function parseSequenceRegexQuery(query: string): RegexQuery | null {
  * combines ordered cross-segment/same-segment probes with per-token probes
  * so large workspaces stay within `findFiles` caps.
  */
-export function sequenceProbePatterns(query: string): string[] {
+export function sequenceProbePatterns(query: string, caseInsensitive = false): string[] {
   const tokens = query.trim().split(/\s+/).filter(Boolean);
   if (tokens.length < 2) {
-    return regexProbePatterns(query);
+    return regexProbePatterns(query, caseInsensitive);
   }
   const patterns: string[] = [];
   const seen = new Set<string>();
@@ -234,7 +248,7 @@ export function sequenceProbePatterns(query: string): string[] {
       patterns.push(p);
     }
   };
-  const escaped = tokens.map(escapeGlobLiteral);
+  const escaped = tokens.map((token) => (caseInsensitive ? escapeGlobInsensitiveLiteral(token) : escapeGlobLiteral(token)));
   add(`**/*${escaped.join('*')}*`);
   const first = escaped[0];
   const last = escaped[escaped.length - 1];
@@ -303,7 +317,7 @@ export function literalChunks(source: string): string[] {
  * Matches are still decided by the regex itself afterwards; every probe is
  * only a recall-bounded candidate source.
  */
-export function regexProbePatterns(source: string): string[] {
+export function regexProbePatterns(source: string, caseInsensitive = false): string[] {
   const seen = new Set<string>();
   const chunks: string[] = [];
   for (const chunk of literalChunks(source)) {
@@ -317,7 +331,7 @@ export function regexProbePatterns(source: string): string[] {
   }
   const patterns: string[] = [];
   for (const chunk of chunks) {
-    const literal = escapeGlobLiteral(chunk);
+    const literal = caseInsensitive ? escapeGlobInsensitiveLiteral(chunk) : escapeGlobLiteral(chunk);
     patterns.push(`**/*${literal}*`, `**/${literal}*/**`);
   }
   return patterns;

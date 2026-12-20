@@ -3,6 +3,7 @@ import {
   combineExcludePatterns,
   deriveDirRows,
   deriveDirRowsForRegex,
+  escapeGlobInsensitiveLiteral,
   escapeGlobLiteral,
   locatorViewHtml,
   matchesLiteralQuery,
@@ -101,12 +102,12 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
         void this.runRegexSearch(mySeq, slash ?? { source: query, flags: '' }, undefined, caseSensitive);
       } else if (sequence) {
         // Sequence queries are plain text, so they follow the Match Case
-        // toggle like literal search (insensitive by default); lowercased
-        // probes keep recall when glob matching is case-sensitive.
+        // toggle like literal search (insensitive by default); character-
+        // class probes keep recall under case-sensitive glob matching.
         void this.runRegexSearch(
           mySeq,
           sequence,
-          sequenceProbePatterns(caseSensitive ? query : query.toLowerCase()),
+          sequenceProbePatterns(query, !caseSensitive),
           caseSensitive,
           true,
         );
@@ -121,7 +122,10 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
     this.pendingSearch = cts;
     const exclude = locateExcludePattern();
     try {
-      const literal = escapeGlobLiteral(query);
+      // Character-class probes when insensitive, since findFiles glob
+      // matching is case-sensitive and plain probes would miss e.g.
+      // `ahIndra/` for query `ahindra`.
+      const literal = caseSensitive ? escapeGlobLiteral(query) : escapeGlobInsensitiveLiteral(query);
       // `findFiles` only returns files, so folders need a second probe for
       // files *under* matching directories, from which the distinct ancestor
       // directories named like the query are derived.
@@ -227,7 +231,7 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
       // Caveat: patterns whose every usable literal is optional
       // (alternations, quantified groups) can miss matches that omit them —
       // the truncation hint covers the bounded-recall cases.
-      const patterns = probePatternsOverride ?? regexProbePatterns(parsed.source);
+      const patterns = probePatternsOverride ?? regexProbePatterns(parsed.source, effectiveFlags.includes('i'));
       const probedLists = await Promise.all(
         patterns.map((pattern) => vscode.workspace.findFiles(pattern, exclude, PREFILTER_CAP, cts.token)),
       );

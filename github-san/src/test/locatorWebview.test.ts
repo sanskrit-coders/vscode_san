@@ -6,6 +6,7 @@ import {
   combineExcludePatterns,
   deriveDirRows,
   deriveDirRowsForRegex,
+  escapeGlobInsensitiveLiteral,
   escapeGlobLiteral,
   escapeRegexLiteral,
   literalChunks,
@@ -24,6 +25,29 @@ test('escapeGlobLiteral neutralizes glob metacharacters', () => {
   assert.equal(escapeGlobLiteral('a*b?c[d]e{f}g!h+i@j(k)l|m'), 'a\\*b\\?c\\[d\\]e\\{f\\}g\\!h\\+i\\@j\\(k\\)l\\|m');
   assert.equal(escapeGlobLiteral('back\\slash'), 'back\\\\slash');
   assert.equal(escapeGlobLiteral('with,comma'), 'with\\,comma');
+});
+
+test('escapeGlobInsensitiveLiteral expands ASCII letters to case classes', () => {
+  assert.equal(escapeGlobInsensitiveLiteral('ahindra'), '[aA][hH][iI][nN][dD][rR][aA]');
+  assert.equal(escapeGlobInsensitiveLiteral('AhIndra'), '[aA][hH][iI][nN][dD][rR][aA]');
+  assert.equal(escapeGlobInsensitiveLiteral('aB*.md'), '[aA][bB]\\*.[mM][dD]');
+  assert.equal(escapeGlobInsensitiveLiteral('plain'), '[pP][lL][aA][iI][nN]');
+});
+
+test('insensitive probes use character classes so case-sensitive globs recall any casing', () => {
+  assert.deepEqual(regexProbePatterns('ahindra', true), [
+    '**/*[aA][hH][iI][nN][dD][rR][aA]*',
+    '**/[aA][hH][iI][nN][dD][rR][aA]*/**',
+  ]);
+  assert.deepEqual(sequenceProbePatterns('notes Atreya', true), [
+    '**/*[nN][oO][tT][eE][sS]*[aA][tT][rR][eE][yY][aA]*',
+    '**/*[nN][oO][tT][eE][sS]*/**/*[aA][tT][rR][eE][yY][aA]*',
+    '**/*[nN][oO][tT][eE][sS]*/**/*[aA][tT][rR][eE][yY][aA]*/**',
+    '**/*[nN][oO][tT][eE][sS]*',
+    '**/*[nN][oO][tT][eE][sS]*/**',
+    '**/*[aA][tT][rR][eE][yY][aA]*',
+    '**/*[aA][tT][rR][eE][yY][aA]*/**',
+  ]);
 });
 
 test('shapeLocatorRows prefers the longest workspace root and splits label/detail', () => {
