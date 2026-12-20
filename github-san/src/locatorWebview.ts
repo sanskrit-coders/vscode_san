@@ -78,8 +78,11 @@ export function deriveDirRows(
   probedFilePaths: readonly string[],
   query: string,
   workspaceRoots: readonly string[],
+  options: { caseSensitive?: boolean } = {},
 ): LocatorRow[] {
-  const needle = query.toLowerCase().replace(/\/+$/, '').replace(/\\/g, '/');
+  const caseSensitive = options.caseSensitive === true;
+  const rawNeedle = query.replace(/\/+$/, '').replace(/\\/g, '/');
+  const needle = caseSensitive ? rawNeedle : rawNeedle.toLowerCase();
   // A multi-segment query is a path: match it against the directory's
   // relative path, since no single segment can contain it. Single words keep
   // precise basename matching (no subtree noise).
@@ -94,9 +97,10 @@ export function deriveDirRows(
       let hit: boolean;
       if (pathMode) {
         const rel = relativeToRoots(dirPath, workspaceRoots);
-        hit = (rel ?? toSlashes(dirPath)).toLowerCase().includes(needle);
+        const haystack = rel ?? toSlashes(dirPath);
+        hit = (caseSensitive ? haystack : haystack.toLowerCase()).includes(needle);
       } else {
-        hit = base.toLowerCase().includes(needle);
+        hit = (caseSensitive ? base : base.toLowerCase()).includes(needle);
       }
       if (!hit) {
         continue;
@@ -106,6 +110,25 @@ export function deriveDirRows(
     }
   }
   return sortDirRows(rows);
+}
+
+/**
+ * Whether a path satisfies a literal Locate query over its
+ * workspace-relative path (falling back to the absolute slashed path outside
+ * every root). Used to enforce the Match Case toggle after glob probes,
+ * whose case behavior is not relied upon here.
+ */
+export function matchesLiteralQuery(
+  fsPath: string,
+  workspaceRoots: readonly string[],
+  query: string,
+  caseSensitive: boolean,
+): boolean {
+  const rel = relativeToRoots(fsPath, workspaceRoots);
+  const haystack = rel ?? toSlashes(fsPath);
+  return caseSensitive
+    ? haystack.includes(query)
+    : haystack.toLowerCase().includes(query.toLowerCase());
 }
 
 /**
@@ -346,9 +369,9 @@ const LOCATOR_CSS = [
   '#rows { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 8px 8px 8px; }',
   '#q { flex: 1 1 auto; min-width: 0; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px; padding: 4px 6px; font-size: 13px; }',
   '#q:focus { outline: 1px solid var(--vscode-focusBorder); }',
-  '#rx { flex: 0 0 auto; background: transparent; color: var(--vscode-descriptionForeground); border: 1px solid transparent; border-radius: 2px; padding: 3px 7px; font-size: 12px; cursor: pointer; }',
-  '#rx:hover { background: var(--vscode-toolbar-hoverBackground); }',
-  '#rx.on { color: var(--vscode-input-foreground); border-color: var(--vscode-focusBorder); background: var(--vscode-toolbar-hoverBackground); }',
+  '#rx, #cs { flex: 0 0 auto; background: transparent; color: var(--vscode-descriptionForeground); border: 1px solid transparent; border-radius: 2px; padding: 3px 7px; font-size: 12px; cursor: pointer; }',
+  '#rx:hover, #cs:hover { background: var(--vscode-toolbar-hoverBackground); }',
+  '#rx.on, #cs.on { color: var(--vscode-input-foreground); border-color: var(--vscode-focusBorder); background: var(--vscode-toolbar-hoverBackground); }',
   '#hint { color: var(--vscode-descriptionForeground); font-size: 12px; padding: 8px 2px; }',
   '.row { display: flex; gap: 6px; align-items: baseline; padding: 2px 4px; border-radius: 3px; cursor: pointer; }',
   '.row:hover { background: var(--vscode-list-hoverBackground); }',
@@ -372,6 +395,7 @@ const RUN_CMD = 'function runCmd(c,a){vscode.postMessage({cmd:"runCommand",comma
 export function locatorViewHtml(nonce: string, cspSource: string): string {
   const body =
     '<div id="bar"><input id="q" type="text" placeholder="Type to locate — space-separated terms match in sequence, /re/flags for regex" autocomplete="off" spellcheck="false">' +
+    '<button id="cs" title="Match case (Alt+C)">Aa</button>' +
     '<button id="rx" title="Use regular expression">.*</button></div>' +
     '<div id="rows"></div>';
   const script =
@@ -388,13 +412,17 @@ export function locatorViewHtml(nonce: string, cspSource: string): string {
     'render();' +
     'const q=document.getElementById("q");' +
     'const rx=document.getElementById("rx");' +
+    'const cs=document.getElementById("cs");' +
     'let ISRE=false;' +
-    'function sendSearch(){vscode.postMessage({cmd:"search",value:q.value,regex:ISRE});}' +
+    'let CS=false;' +
+    'function sendSearch(){vscode.postMessage({cmd:"search",value:q.value,regex:ISRE,caseSensitive:CS});}' +
     'q.addEventListener("input",sendSearch);' +
     'rx.addEventListener("click",()=>{ISRE=!ISRE;rx.classList.toggle("on",ISRE);sendSearch();q.focus();});' +
+    'cs.addEventListener("click",()=>{CS=!CS;cs.classList.toggle("on",CS);sendSearch();q.focus();});' +
     'q.addEventListener("keydown",ev=>' +
     '{if(ev.key==="Enter"){const first=ROWS[0];if(first){vscode.postMessage({cmd:"open",fsPath:first.fsPath,kind:first.kind||"file",first:true});}}' +
-    'else if(ev.key==="Escape"){q.value="";vscode.postMessage({cmd:"search",value:""});}});' +
+    'else if(ev.altKey&&(ev.key==="c"||ev.key==="C")){ev.preventDefault();CS=!CS;cs.classList.toggle("on",CS);sendSearch();}' +
+    'else if(ev.key==="Escape"){q.value="";sendSearch();}});' +
     'document.getElementById("rows").addEventListener("click",ev=>' +
     '{const row=ev.target.closest("[data-fs]");if(!row)return;vscode.postMessage({cmd:"open",fsPath:row.getAttribute("data-fs"),kind:row.getAttribute("data-kind")||"file"});});' +
     'window.addEventListener("message",ev=>{const m=ev.data||{};' +

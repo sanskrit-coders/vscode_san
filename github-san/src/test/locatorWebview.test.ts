@@ -10,6 +10,7 @@ import {
   escapeRegexLiteral,
   literalChunks,
   locatorViewHtml,
+  matchesLiteralQuery,
   parseRegexQuery,
   parseSequenceRegexQuery,
   regexProbePatterns,
@@ -63,6 +64,29 @@ test('deriveDirRows includes nested matching directories and ignores file-name-o
     { fsPath: '/ws/a/content', label: 'content/', detail: 'a', kind: 'dir' },
     { fsPath: '/ws/a/content/b/content', label: 'content/', detail: 'a/content/b', kind: 'dir' },
   ]);
+});
+
+test('deriveDirRows honors the caseSensitive option (insensitive by default)', () => {
+  const probed = ['/ws/a/Content/b/deep.md', '/ws/a/content/b/deep.md'];
+  assert.deepEqual(
+    deriveDirRows(probed, 'Content', ['/ws']).map((r) => r.fsPath),
+    ['/ws/a/Content', '/ws/a/content'],
+  );
+  assert.deepEqual(deriveDirRows(probed, 'Content', ['/ws'], { caseSensitive: true }), [
+    { fsPath: '/ws/a/Content', label: 'Content/', detail: 'a', kind: 'dir' },
+  ]);
+  assert.deepEqual(deriveDirRows(probed, 'content', ['/ws'], { caseSensitive: true }), [
+    { fsPath: '/ws/a/content', label: 'content/', detail: 'a', kind: 'dir' },
+  ]);
+});
+
+test('matchesLiteralQuery enforces case only when requested', () => {
+  assert.equal(matchesLiteralQuery('/ws/a/Content/top.md', ['/ws'], 'Content', true), true);
+  assert.equal(matchesLiteralQuery('/ws/a/content/top.md', ['/ws'], 'Content', true), false);
+  assert.equal(matchesLiteralQuery('/ws/a/content/top.md', ['/ws'], 'Content', false), true);
+  assert.equal(matchesLiteralQuery('/ws/a/content/top.md', ['/ws'], 'content/top', true), true);
+  assert.equal(matchesLiteralQuery('/ws/a/content/top.md', ['/ws'], 'Content/top', true), false);
+  assert.equal(matchesLiteralQuery('/elsewhere/Content/x.md', [], 'Content', true), true);
 });
 
 test('deriveDirRows deduplicates and falls back outside workspace roots', () => {
@@ -165,12 +189,15 @@ test('deriveDirRowsForRegex ignores the global flag across repeated tests', () =
   );
 });
 
-test('locatorViewHtml renders an inline filter box with a regex toggle', () => {
+test('locatorViewHtml renders an inline filter box with regex and match-case toggles', () => {
   const html = locatorViewHtml('nonce123', 'csp-src');
   assert.match(html, /<input id="q"/);
   assert.match(html, /file or folder/);
   assert.match(html, /data-kind/);
   assert.match(html, /id="rx"/);
+  assert.match(html, /id="cs"[^>]*>Aa<\/button>/);
+  assert.match(html, /Match case \(Alt\+C\)/);
+  assert.match(html, /caseSensitive:CS/);
 });
 
 test('locatorViewHtml pins the locate bar while scrolling matches and resets scroll on new results', () => {

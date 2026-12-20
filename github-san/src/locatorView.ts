@@ -5,6 +5,7 @@ import {
   deriveDirRowsForRegex,
   escapeGlobLiteral,
   locatorViewHtml,
+  matchesLiteralQuery,
   parseRegexQuery,
   parseSequenceRegexQuery,
   regexProbePatterns,
@@ -55,13 +56,13 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
     view.webview.html = locatorViewHtml(makeNonce(), view.webview.cspSource);
     view.webview.onDidReceiveMessage(
       (
-        message: { cmd?: string; value?: unknown; regex?: unknown; fsPath?: unknown; kind?: unknown; first?: unknown },
+        message: { cmd?: string; value?: unknown; regex?: unknown; caseSensitive?: unknown; fsPath?: unknown; kind?: unknown; first?: unknown },
       ) => {
         if (!message) {
           return;
         }
         if (message.cmd === 'search') {
-          this.onSearch(String(message.value ?? ''), message.regex === true);
+          this.onSearch(String(message.value ?? ''), message.regex === true, message.caseSensitive === true);
         } else if (message.cmd === 'open' && typeof message.fsPath === 'string') {
           const kind = message.kind === 'dir' ? 'dir' : 'file';
           void this.openEntry(message.fsPath, kind, message.first === true);
@@ -80,7 +81,7 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
     void this.view?.webview.postMessage(message);
   }
 
-  private onSearch(rawValue: string, regexMode: boolean): void {
+  private onSearch(rawValue: string, regexMode: boolean, caseSensitive: boolean): void {
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = undefined;
@@ -97,16 +98,25 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       if (slash || regexMode) {
-        void this.runRegexSearch(mySeq, slash ?? { source: query, flags: '' });
+        void this.runRegexSearch(mySeq, slash ?? { source: query, flags: '' }, undefined, caseSensitive);
       } else if (sequence) {
-        void this.runRegexSearch(mySeq, sequence, sequenceProbePatterns(query));
+        // Sequence queries are plain text, so they follow the Match Case
+        // toggle like literal search (insensitive by default); lowercased
+        // probes keep recall when glob matching is case-sensitive.
+        void this.runRegexSearch(
+          mySeq,
+          sequence,
+          sequenceProbePatterns(caseSensitive ? query : query.toLowerCase()),
+          caseSensitive,
+          true,
+        );
       } else {
-        void this.runLiteralSearch(mySeq, query);
+        void this.runLiteralSearch(mySeq, query, caseSensitive);
       }
     }, DEBOUNCE_MS);
   }
 
-  private async runLiteralSearch(seq: number, query: string): Promise<void> {
+  private async runLiteralSearch(seq: number, query: string, caseSensitive: boolean): Promise<void> {
     const cts = new vscode.CancellationTokenSource();
     this.pendingSearch = cts;
     const exclude = locateExcludePattern();
@@ -125,18 +135,27 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
       const roots = (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath);
       const seenFiles = new Set(fileUris.map((uri) => uri.fsPath));
       const extraFiles = dirProbeUris.filter((uri) => !seenFiles.has(uri.fsPath));
+      // Glob probe case behavior is not relied upon: when Match Case is on,
+      // enforce it here over the workspace-relative paths.
+      const keptFileUris = caseSensitive
+        ? fileUris.filter((uri) => matchesLiteralQuery(uri.fsPath, roots, query, true))
+        : fileUris;
+      const keptExtraFiles = caseSensitive
+        ? extraFiles.filter((uri) => matchesLiteralQuery(uri.fsPath, roots, query, true))
+        : extraFiles;
       const dirRows = deriveDirRows(
         [...dirProbeUris, ...fileUris].map((uri) => uri.fsPath),
         query,
         roots,
+        { caseSensitive },
       );
       const fileRows = [
         ...shapeLocatorRows(
-          fileUris.map((uri) => uri.fsPath),
+          keptFileUris.map((uri) => uri.fsPath),
           roots,
         ),
         ...shapeLocatorRows(
-          extraFiles.map((uri) => uri.fsPath),
+          keptExtraFiles.map((uri) => uri.fsPath),
           roots,
         ),
       ];
@@ -176,13 +195,23 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
     seq: number,
     parsed: { source: string; flags: string },
     probePatternsOverride?: readonly string[],
+    caseSensitive = false,
+    insensitiveByDefault = false,
   ): Promise<void> {
+    // Match Case on strips any `i` flag; sequence (plain-text) queries gain
+    // `i` when it is off, while explicit /pattern/flags keep their meaning.
+    let effectiveFlags = parsed.flags.replace(/g/g, '');
+    if (caseSensitive) {
+      effectiveFlags = effectiveFlags.replace(/i/g, '');
+    } else if (insensitiveByDefault && !effectiveFlags.includes('i')) {
+      effectiveFlags += 'i';
+    }
     let re: RegExp;
     try {
-      re = new RegExp(parsed.source, parsed.flags.replace(/g/g, ''));
+      re = new RegExp(parsed.source, effectiveFlags);
     } catch {
       if (seq === this.seq) {
-        this.post({ cmd: 'data', rows: [], hint: `Invalid regular expression /${parsed.source}/${parsed.flags}.` });
+        this.post({ cmd: 'data', rows: [], hint: `Invalid regular expression /${parsed.source}/${effectiveFlags}.` });
       }
       return;
     }
@@ -239,14 +268,14 @@ export class LocatorViewProvider implements vscode.WebviewViewProvider {
         rows,
         hint:
           rows.length === 0
-            ? `No files or folders match /${parsed.source}/${parsed.flags}.`
+            ? `No files or folders match /${parsed.source}/${effectiveFlags}.`
             : capped
               ? `Showing the first ${MAX_RESULTS} matches — keep typing to narrow down.`
               : undefined,
       });
     } catch {
       if (seq === this.seq) {
-        this.post({ cmd: 'data', rows: [], hint: `Search failed for /${parsed.source}/${parsed.flags}.` });
+        this.post({ cmd: 'data', rows: [], hint: `Search failed for /${parsed.source}/${effectiveFlags}.` });
       }
     } finally {
       if (this.pendingSearch === cts) {
