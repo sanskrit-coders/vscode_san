@@ -254,3 +254,85 @@ test('changes webview prefills the message, renders trees, and commits', () => {
     args: [{ repoRoot: '/ws/a', relPath: 'sub/f.md' }],
   });
 });
+
+test('changes webview right-click on folder offers jump-to-source and rename', () => {
+  const h = runClient(changesViewHtml('NONCE', 'CSP'));
+  h.fireWindow('message', {
+    data: {
+      cmd: 'data',
+      repos: [
+        {
+          repoRoot: '/ws/a',
+          label: 'a',
+          summary: 'main ~1',
+          files: [{ path: 'sub/f.md', letter: 'M', statusWord: 'Modified', absPath: '/ws/a/sub/f.md' }],
+          ahead: [],
+          behind: [],
+          aheadTotal: 0,
+          behindTotal: 0,
+        },
+      ],
+      scopeLabel: 'Scope: a',
+      suggestion: 'Update 1 file in a',
+      emptyText: 'Working tree is clean.',
+    },
+  });
+  const html = h.els.rows.innerHTML;
+  assert.match(html, /data-dir="sub"/);
+  assert.match(html, /data-repo="\/ws\/a"/);
+
+  const ctxBtns: FakeEl[] = [];
+  const ctxEl = makeEl({
+    querySelectorAll: (sel: string): FakeEl[] => {
+      if (sel !== 'button') return [];
+      ctxBtns.length = 0;
+      for (const m of ctxEl.innerHTML.matchAll(/<button data-i="(\d+)">([^<]*)<\/button>/g)) {
+        const idx = m[1];
+        const label = m[2];
+        ctxBtns.push(makeEl({ textContent: label, getAttribute: (n) => (n === 'data-i' ? idx : null) }));
+      }
+      return ctxBtns;
+    },
+  });
+  h.els.ctx = ctxEl;
+  const dirEl = makeEl();
+  dirEl.getAttribute = (name: string): string | null =>
+    name === 'data-repo' ? '/ws/a' : name === 'data-dir' ? 'sub' : name === 'data-coll' ? '/ws/a::sub' : null;
+  const ctxTarget = makeEl();
+  ctxTarget.closest = (sel: string): FakeEl | null => {
+    if (sel === '[data-path]') return null;
+    if (sel === '[data-dir]') return dirEl;
+    return null;
+  };
+  for (const fn of h.els.rows.listeners.contextmenu ?? []) {
+    fn({ clientX: 10, clientY: 20, target: ctxTarget, preventDefault: () => undefined });
+  }
+  assert.match(ctxEl.innerHTML, /Jump to Source/);
+  assert.match(ctxEl.innerHTML, /Rename/);
+
+  const renameBtn = ctxBtns.find((b) => b.textContent === 'Rename');
+  assert.ok(renameBtn, 'expected Rename button in context menu');
+  for (const fn of renameBtn.listeners.click ?? []) {
+    fn();
+  }
+  assert.deepEqual(h.posted[h.posted.length - 1], {
+    cmd: 'runCommand',
+    command: 'githubSan.renameRepoPath',
+    args: [{ repoRoot: '/ws/a', relPath: 'sub' }],
+  });
+
+  // Jump to source also works for folder.
+  for (const fn of h.els.rows.listeners.contextmenu ?? []) {
+    fn({ clientX: 10, clientY: 20, target: ctxTarget, preventDefault: () => undefined });
+  }
+  const jumpBtn = ctxBtns.find((b) => b.textContent === 'Jump to Source');
+  assert.ok(jumpBtn, 'expected Jump to Source button in folder context menu');
+  for (const fn of jumpBtn.listeners.click ?? []) {
+    fn();
+  }
+  assert.deepEqual(h.posted[h.posted.length - 1], {
+    cmd: 'runCommand',
+    command: 'githubSan.jumpToSource',
+    args: [{ repoRoot: '/ws/a', relPath: 'sub' }],
+  });
+});

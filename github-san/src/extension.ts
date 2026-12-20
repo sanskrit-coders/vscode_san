@@ -388,6 +388,16 @@ export function activate(context: vscode.ExtensionContext): void {
         await vscode.commands.executeCommand('revealInExplorer', uri);
       },
     ),
+    vscode.commands.registerCommand(
+      'githubSan.renameRepoPath',
+      async (node?: { repoRoot?: string; relPath?: string }) => {
+        if (!node?.repoRoot || !node?.relPath || !repoScopeController) {
+          vscode.window.showWarningMessage('Select a folder in Github-san Changes to rename.');
+          return;
+        }
+        await repoScopeController.renamePath(node.repoRoot, node.relPath);
+      },
+    ),
     vscode.window.tabGroups.onDidChangeTabs((event) => {
       for (const tab of event.closed) {
         const input = tab.input;

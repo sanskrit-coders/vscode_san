@@ -606,15 +606,58 @@ export class RepoScopeController implements vscode.Disposable {
       while (cur && !fs.existsSync(cur) && cur !== path.dirname(cur)) {
         cur = path.dirname(cur);
       }
-      vscode.window.showWarningMessage(`File does not exist on disk: ${relPath}`);
+      vscode.window.showWarningMessage(`Path does not exist on disk: ${relPath}`);
       if (cur && fs.existsSync(cur)) {
         await vscode.commands.executeCommand('revealInExplorer', vscode.Uri.file(cur));
       }
       return;
     }
     const uri = vscode.Uri.file(absPath);
+    const stat = fs.statSync(absPath);
+    if (stat.isDirectory()) {
+      // Reveal/select the folder in the Explorer view.
+      await vscode.commands.executeCommand('revealInExplorer', uri);
+      return;
+    }
     await vscode.commands.executeCommand('vscode.open', uri, { preview: false });
     await vscode.commands.executeCommand('revealInExplorer', uri);
+  }
+
+  async renamePath(repoRoot: string, relPath: string): Promise<void> {
+    const absPath = path.join(repoRoot, ...relPath.split('/'));
+    if (!fs.existsSync(absPath)) {
+      vscode.window.showWarningMessage(`Path does not exist on disk: ${relPath}`);
+      return;
+    }
+    const base = path.basename(absPath);
+    const isDir = fs.statSync(absPath).isDirectory();
+    const newName = await vscode.window.showInputBox({
+      title: isDir ? 'Rename Folder' : 'Rename File',
+      prompt: `New name for ${relPath}`,
+      value: base,
+      valueSelection: [0, base.lastIndexOf('.') > 0 && !isDir ? base.lastIndexOf('.') : base.length],
+    });
+    if (newName === undefined || newName === base || newName.trim() === '') {
+      return;
+    }
+    if (newName.includes('/') || newName.includes('\\')) {
+      vscode.window.showErrorMessage('Name must not contain path separators.');
+      return;
+    }
+    const target = path.join(path.dirname(absPath), newName);
+    if (fs.existsSync(target)) {
+      vscode.window.showErrorMessage(`Target already exists: ${target}`);
+      return;
+    }
+    try {
+      await vscode.workspace.fs.rename(vscode.Uri.file(absPath), vscode.Uri.file(target), { overwrite: false });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      vscode.window.showErrorMessage(`Rename failed: ${detail}`);
+      return;
+    }
+    this.scheduleStatusRefresh(300);
+    await refreshBuiltInGitRepo(repoRoot);
   }
 
   /** Commit (and optionally push) every repo under the scope with work to do. */
