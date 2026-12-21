@@ -1280,19 +1280,8 @@ async function handleCommitAndPush(
   }
 
   let commitMessage: string | undefined = presetMessage;
-  if (state.hasChanges && commitMessage === undefined) {
-    const repoName = path.basename(repoRoot);
-    commitMessage = await vscode.window.showInputBox({
-      title: `Commit & Push (${repoName})`,
-      prompt: state.hasStaged
-        ? `Commit staged changes in ${repoName} and push`
-        : `Stage all changes in ${repoName}, commit, and push`,
-      placeHolder: 'Commit message',
-      validateInput: (value) => (value.trim() ? null : 'Commit message cannot be empty'),
-    });
-    if (commitMessage === undefined) {
-      return;
-    }
+  if (state.hasChanges && (!commitMessage || !commitMessage.trim())) {
+    commitMessage = state.suggestedCommitMessage || `Update ${path.basename(repoRoot)}`;
   }
 
   activeExtensionPushes.add(repoRoot);
@@ -1318,11 +1307,12 @@ async function handleCommitAndPush(
     }
 
     const actionVerb = result.committed ? 'Committed and pushed' : 'Pushed';
+    const msgSuffix = result.committed && commitMessage ? `: "${commitMessage}"` : '';
     const subSuffix =
       result.pushedSubmodules.length > 0
         ? ` (including submodules: ${result.pushedSubmodules.join(', ')})`
         : '';
-    vscode.window.showInformationMessage(`${actionVerb} ${path.basename(repoRoot)}${subSuffix}.`);
+    vscode.window.showInformationMessage(`${actionVerb} ${path.basename(repoRoot)}${msgSuffix}${subSuffix}.`);
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (!message.toLowerCase().includes('cancelled')) {

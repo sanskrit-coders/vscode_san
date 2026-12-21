@@ -23,6 +23,7 @@ export interface RepoCommitState {
   readonly hasUpstream: boolean;
   readonly aheadCount: number;
   readonly needsInitialPush: boolean;
+  readonly suggestedCommitMessage: string;
 }
 
 export interface CommitAndPushOptions {
@@ -76,6 +77,79 @@ export function parsePorcelainZStatus(stdout: string): {
 }
 
 /**
+ * Extracts staged and all changed/untracked repo-relative paths from
+ * `git status --porcelain=v1 -z` output.
+ */
+export function parsePorcelainZPaths(stdout: string): {
+  stagedPaths: string[];
+  allPaths: string[];
+} {
+  const stagedPaths: string[] = [];
+  const allPaths: string[] = [];
+  const parts = stdout.split('\0');
+
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry || entry.length < 4) {
+      continue;
+    }
+    const x = entry[0];
+    const y = entry[1];
+    const filePath = entry.slice(3);
+    allPaths.push(filePath);
+    if (x !== '?' && x !== ' ') {
+      stagedPaths.push(filePath);
+    }
+    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+      i++;
+    }
+  }
+
+  return { stagedPaths, allPaths };
+}
+
+function repoDisplayLabel(repoRoot: string): string {
+  const base = path.basename(repoRoot);
+  if (base === 'content' || base === 'static') {
+    const parent = path.basename(path.dirname(repoRoot));
+    if (parent && parent !== '.') {
+      return `${parent}/${base}`;
+    }
+  }
+  return base || repoRoot;
+}
+
+function shortCommitPathLabel(relPath: string): string {
+  const clean = relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (clean.length <= 40) {
+    return clean;
+  }
+  const parts = clean.split('/').filter(Boolean);
+  return parts.length > 2 ? parts.slice(-2).join('/') : clean;
+}
+
+/**
+ * Builds a concise automatic commit message from changed/staged paths in `repoRoot`.
+ */
+export function buildAutoCommitMessage(repoRoot: string, statusPorcelainZ: string): string {
+  const { hasStaged, hasUnstagedOrUntracked } = parsePorcelainZStatus(statusPorcelainZ);
+  if (!hasStaged && !hasUnstagedOrUntracked) {
+    return '';
+  }
+  const { stagedPaths, allPaths } = parsePorcelainZPaths(statusPorcelainZ);
+  const targetPaths = hasStaged && stagedPaths.length > 0 ? stagedPaths : allPaths;
+  const label = repoDisplayLabel(repoRoot);
+  if (targetPaths.length === 0) {
+    return `Update ${label}`;
+  }
+  const shown = targetPaths.slice(0, 3).map(shortCommitPathLabel).join(', ');
+  if (targetPaths.length <= 3) {
+    return `Update ${shown}`;
+  }
+  return `Update ${targetPaths.length} files in ${label} (${shown}, +${targetPaths.length - 3} more)`;
+}
+
+/**
  * Inspects working tree changes and push status for `repoRoot`.
  */
 export async function inspectRepoCommitState(
@@ -97,6 +171,7 @@ export async function inspectRepoCommitState(
 
   const { hasStaged, hasUnstagedOrUntracked } = parsePorcelainZStatus(statusRes.stdout);
   const hasChanges = hasStaged || hasUnstagedOrUntracked;
+  const suggestedCommitMessage = buildAutoCommitMessage(repoRoot, statusRes.stdout);
 
   const branchRes = await runGitWithOptions(
     repoRoot,
@@ -149,6 +224,7 @@ export async function inspectRepoCommitState(
     hasUpstream,
     aheadCount,
     needsInitialPush,
+    suggestedCommitMessage,
   };
 }
 
