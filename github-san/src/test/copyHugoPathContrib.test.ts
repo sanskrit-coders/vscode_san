@@ -39,5 +39,14 @@ test('copy hugo path command, shortcut, and file menus are contributed', () => {
       entries.some((m) => m.command === 'githubSan.copyHugoPath' && (m.when ?? '').includes('resourceScheme == file')),
       `expected githubSan.copyHugoPath on the ${menuId} menu for files`,
     );
+    const hugoIdx = entries.findIndex((m) => m.command === 'githubSan.copyHugoPath');
+    const liveIdx = entries.findIndex(
+      (m) => m.command === 'githubSan.copyLiveHugoPath' && (m.when ?? '').includes('resourceScheme == file'),
+    );
+    assert.ok(liveIdx > hugoIdx, `expected githubSan.copyLiveHugoPath below githubSan.copyHugoPath on ${menuId}`);
   }
+
+  const liveCmd = commands.find((c) => c.command === 'githubSan.copyLiveHugoPath');
+  assert.ok(liveCmd, 'expected a contributes.commands entry for githubSan.copyLiveHugoPath');
+  assert.equal(liveCmd?.title, 'Copy Live Hugo Path');
 });

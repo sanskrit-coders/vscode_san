@@ -11,6 +11,7 @@ import {
   readRemoteUrlsFromConfig,
   resolveGithubUrl,
   toHugoIncludePath,
+  toHugoLiveUrl,
 } from '../gitHubUrlResolver';
 
 test('parseGithubBaseUrl handles standard and SCP remotes', () => {
@@ -135,6 +136,63 @@ test('toHugoIncludePath renders js_include urls for content and static trees', (
   assert.equal(
     toHugoIncludePath('/somewhere/myrepo/content/a/b.md', { repoRoot: '/somewhere/myrepo' }),
     '/myrepo/content/a/b',
+  );
+});
+
+test('toHugoLiveUrl resolves live site URLs from config.toml baseURL and fallback rules', () => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'vscode-ghsan-livehugo-'));
+  try {
+    const siteRoot = path.join(tempRoot, 'rAmAnujIyam');
+    const contentPage = path.join(siteRoot, 'content', 'tattvam', 'venkaTa-nAtha-shAkhA', 'vishvAsaH', 'prameyAH', 'jIvAnAM_sheShatvam.md');
+    const sectionIndex = path.join(siteRoot, 'content', 'tattvam', '_index.md');
+    const staticMd = path.join(siteRoot, 'static', 'tattvam', 'raw.md');
+    const contentImg = path.join(siteRoot, 'content', 'img', 'logo.png');
+    fs.mkdirSync(path.dirname(contentPage), { recursive: true });
+    fs.mkdirSync(path.dirname(staticMd), { recursive: true });
+    fs.mkdirSync(path.dirname(contentImg), { recursive: true });
+    fs.writeFileSync(path.join(siteRoot, 'config.toml'), 'baseURL = "https://vishvAsa.github.io/rAmAnujIyam/"\ndisablePathToLower = true\n', 'utf8');
+    fs.writeFileSync(contentPage, '', 'utf8');
+    fs.writeFileSync(sectionIndex, '', 'utf8');
+    fs.writeFileSync(staticMd, '', 'utf8');
+    fs.writeFileSync(contentImg, '', 'utf8');
+
+    assert.equal(
+      toHugoLiveUrl(contentPage),
+      'https://vishvAsa.github.io/rAmAnujIyam/tattvam/venkaTa-nAtha-shAkhA/vishvAsaH/prameyAH/jIvAnAM_sheShatvam/',
+    );
+    assert.equal(toHugoLiveUrl(sectionIndex), 'https://vishvAsa.github.io/rAmAnujIyam/tattvam/');
+    assert.equal(toHugoLiveUrl(path.join(siteRoot, 'content', 'tattvam')), 'https://vishvAsa.github.io/rAmAnujIyam/tattvam/');
+    assert.equal(toHugoLiveUrl(path.join(siteRoot, 'content')), 'https://vishvAsa.github.io/rAmAnujIyam/');
+    assert.equal(toHugoLiveUrl(staticMd), 'https://vishvAsa.github.io/rAmAnujIyam/tattvam/raw.md');
+    assert.equal(toHugoLiveUrl(contentImg), 'https://vishvAsa.github.io/rAmAnujIyam/img/logo.png');
+
+    // Non-GitHub baseURL (e.g. rahaShTippanyaH on Bitbucket) and nested hugo-source dir (jyotishar).
+    const jyotishRoot = path.join(tempRoot, 'jyotishar', 'hugo-source');
+    const jyotishPage = path.join(jyotishRoot, 'content', 'lookup.md');
+    fs.mkdirSync(path.dirname(jyotishPage), { recursive: true });
+    fs.writeFileSync(path.join(jyotishRoot, 'config.toml'), 'baseURL = "https://jyotisham.github.io/jyotishar/"\n', 'utf8');
+    fs.writeFileSync(jyotishPage, '', 'utf8');
+    assert.equal(toHugoLiveUrl(jyotishPage), 'https://jyotisham.github.io/jyotishar/lookup/');
+  } finally {
+    fs.rmSync(tempRoot, { recursive: true, force: true });
+  }
+
+  // Fallback without config.toml on disk.
+  assert.equal(
+    toHugoLiveUrl('/virtual/vishvAsa/rahaShTippanyaH/content/vyApAraH/meSha/index.md'),
+    'https://agnirahas.bitbucket.io/vyApAraH/meSha/',
+  );
+  assert.equal(
+    toHugoLiveUrl('/virtual/vishvAsa/vishvAsa.github.io/content/about.md'),
+    'https://vishvAsa.github.io/about/',
+  );
+  assert.equal(
+    toHugoLiveUrl('/virtual/vishvAsa/vedAH_yajuH/static/taittirIyam/01.md'),
+    'https://vishvAsa.github.io/vedAH_yajuH/taittirIyam/01.md',
+  );
+  assert.equal(
+    toHugoLiveUrl('/tmp/standalone/rAmAnujIyam/tattvam/foo.md', { repoRoot: '/tmp/standalone/rAmAnujIyam' }),
+    'https://vishvAsa.github.io/rAmAnujIyam/tattvam/foo/',
   );
 });
 

@@ -108,6 +108,159 @@ export function toHugoIncludePath(fsPath: string, options: { repoRoot?: string |
   return `/${body.join('/')}`;
 }
 
+const KNOWN_HUGO_ORG_DIRS = new Set([
+  'vishvAsa',
+  'sanskrit-coders',
+  'sanskrit',
+  'jyotisham',
+  'subhashita',
+  'xetram',
+  'hindutva',
+  'become-hindu',
+]);
+
+function readHugoBaseUrlFromConfig(configPath: string): string | null {
+  try {
+    const content = fs.readFileSync(configPath, 'utf8');
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) {
+        continue;
+      }
+      const match = /^baseURL\s*=\s*(['"])([^'"]+)\1/i.exec(line);
+      if (match) {
+        return match[2].trim();
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function findHugoSiteRootAndBaseUrl(fsPath: string): { siteRoot: string; baseUrl: string } | null {
+  let cur = isDirectorySafe(fsPath) ? fsPath : path.dirname(fsPath);
+  while (true) {
+    for (const cfgName of ['config.toml', 'hugo.toml']) {
+      const cfgPath = path.join(cur, cfgName);
+      if (isFileSafe(cfgPath)) {
+        const baseUrl = readHugoBaseUrlFromConfig(cfgPath);
+        if (baseUrl) {
+          return { siteRoot: cur, baseUrl };
+        }
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      break;
+    }
+    cur = parent;
+  }
+  return null;
+}
+
+function inferFallbackHugoSite(
+  normalized: string,
+  repoRoot?: string | null,
+): { baseUrl: string; relSegments: string[] } {
+  const segments = normalized.split(path.sep).filter(Boolean);
+  const orgIdx = segments.findIndex((s) => KNOWN_HUGO_ORG_DIRS.has(s));
+  if (orgIdx >= 0 && orgIdx < segments.length - 1) {
+    const org = segments[orgIdx];
+    const repo = segments[orgIdx + 1];
+    const relSegments = segments.slice(orgIdx + 2);
+    if (org === 'vishvAsa' && repo === 'rahaShTippanyaH') {
+      return { baseUrl: 'https://agnirahas.bitbucket.io/', relSegments };
+    }
+    if (repo.toLowerCase() === `${org.toLowerCase()}.github.io`) {
+      return { baseUrl: `https://${org}.github.io/`, relSegments };
+    }
+    return { baseUrl: `https://${org}.github.io/${repo}/`, relSegments };
+  }
+  if (repoRoot) {
+    const absRoot = path.resolve(repoRoot);
+    const rootBase = path.basename(absRoot);
+    const rel = path.relative(absRoot, normalized);
+    const relSegments =
+      rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) ? rel.split(path.sep).filter(Boolean) : [];
+    if (rootBase === 'content' || rootBase === 'static') {
+      const siteDir = path.dirname(absRoot);
+      const repo = path.basename(siteDir);
+      const orgDir = path.basename(path.dirname(siteDir));
+      const baseUrl =
+        orgDir && orgDir !== '.' ? `https://${orgDir}.github.io/${repo}/` : `https://vishvAsa.github.io/${repo}/`;
+      return { baseUrl, relSegments: [rootBase, ...relSegments] };
+    }
+    const org = path.basename(path.dirname(absRoot));
+    const baseUrl =
+      org && org !== '.' && KNOWN_HUGO_ORG_DIRS.has(org)
+        ? `https://${org}.github.io/${rootBase}/`
+        : `https://vishvAsa.github.io/${rootBase}/`;
+    return { baseUrl, relSegments };
+  }
+  const treeIdx = segments.findIndex((s) => s === 'content' || s === 'static');
+  if (treeIdx > 0) {
+    const repo = segments[treeIdx - 1];
+    return { baseUrl: `https://vishvAsa.github.io/${repo}/`, relSegments: segments.slice(treeIdx) };
+  }
+  return { baseUrl: 'https://vishvAsa.github.io/', relSegments: segments };
+}
+
+/**
+ * Maps a local file/folder path to its deployed live Hugo URL (using the
+ * enclosing site's `config.toml` `baseURL` when present, or org/repo fallback):
+ * `content/.../foo.md` -> `<baseURL>.../foo/`, `content/.../_index.md` or
+ * `index.md` or folder -> `<baseURL>.../`, `static/.../file` -> `<baseURL>.../file`.
+ */
+export function toHugoLiveUrl(fsPath: string, options: { repoRoot?: string | null } = {}): string {
+  const normalized = path.resolve(fsPath);
+  const discovered = findHugoSiteRootAndBaseUrl(normalized);
+  let baseUrl: string;
+  let relSegments: string[];
+  if (discovered) {
+    baseUrl = discovered.baseUrl;
+    const rel = path.relative(discovered.siteRoot, normalized);
+    relSegments =
+      rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) ? rel.split(path.sep).filter(Boolean) : [];
+  } else {
+    const fallback = inferFallbackHugoSite(normalized, options.repoRoot);
+    baseUrl = fallback.baseUrl;
+    relSegments = fallback.relSegments;
+  }
+
+  const normBase = baseUrl.replace(/\/+$/, '') + '/';
+  if (relSegments.length === 0) {
+    return normBase;
+  }
+
+  const isDirOnDisk = isDirectorySafe(normalized);
+  const isFileOnDisk = isFileSafe(normalized);
+  const tree = relSegments[0] === 'content' || relSegments[0] === 'static' ? relSegments[0] : null;
+  let outSegments = tree ? relSegments.slice(1) : relSegments;
+  if (outSegments.length === 0) {
+    return normBase;
+  }
+
+  if (tree === 'content' || (!discovered && tree === null)) {
+    const last = outSegments[outSegments.length - 1];
+    const lower = last.toLowerCase();
+    if (lower === '_index.md' || lower === 'index.md') {
+      outSegments = outSegments.slice(0, -1);
+      return outSegments.length === 0 ? normBase : `${normBase}${encodePathSegments(outSegments.join('/'))}/`;
+    }
+    if (lower.endsWith('.md') && !isDirOnDisk && (tree === 'content' || lower !== 'readme.md')) {
+      outSegments = [...outSegments.slice(0, -1), last.slice(0, -3)];
+      return `${normBase}${encodePathSegments(outSegments.join('/'))}/`;
+    }
+    const looksLikeDir = isDirOnDisk || (!isFileOnDisk && !path.extname(last));
+    return `${normBase}${encodePathSegments(outSegments.join('/'))}${looksLikeDir ? '/' : ''}`;
+  }
+
+  const last = outSegments[outSegments.length - 1];
+  const looksLikeDir = isDirOnDisk || (!isFileOnDisk && !path.extname(last));
+  return `${normBase}${encodePathSegments(outSegments.join('/'))}${looksLikeDir ? '/' : ''}`;
+}
+
 /**
  * Parses common Git remote URL forms into `https://github.com/<owner>/<repo>`,
  * or returns `null` when the remote is not a GitHub repository URL.

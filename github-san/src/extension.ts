@@ -50,6 +50,7 @@ import {
   resolveGithubUrl,
   runGit,
   toHugoIncludePath,
+  toHugoLiveUrl,
 } from './gitHubUrlResolver';
 import { computeDetailsFoldingRanges, findAdjacentDetailsTag } from './markdownDetailsFolding';
 import {
@@ -135,6 +136,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand('githubSan.copyHugoPath', async (...args: unknown[]) => {
       await handleCopyHugoPath(args);
+    }),
+    vscode.commands.registerCommand('githubSan.copyLiveHugoPath', async (...args: unknown[]) => {
+      await handleCopyLiveHugoPath(args);
     }),
     vscode.commands.registerCommand('githubSan.openInOpencode', async (...args: unknown[]) => {
       await handleOpenInOpencode(args);
@@ -559,6 +563,19 @@ async function handleCopyHugoPath(args: readonly unknown[]): Promise<void> {
   const hugoPath = toHugoIncludePath(targetPath, { repoRoot });
   await vscode.env.clipboard.writeText(hugoPath);
   vscode.window.showInformationMessage(`Hugo path copied: ${hugoPath}`);
+}
+
+async function handleCopyLiveHugoPath(args: readonly unknown[]): Promise<void> {
+  const { targetPath } = resolveFirstPath(args);
+  if (!targetPath) {
+    vscode.window.showWarningMessage('Select a local file or folder first.');
+    return;
+  }
+  const repoRoot =
+    resolveTargetRepoRoot([targetPath], getLocalWorkspaceDirs()) ?? findGitLocation(targetPath)?.repoRoot ?? null;
+  const liveUrl = toHugoLiveUrl(targetPath, { repoRoot });
+  await vscode.env.clipboard.writeText(liveUrl);
+  vscode.window.showInformationMessage(`Live Hugo URL copied: ${liveUrl}`);
 }
 
 async function handleOpenInOpencode(args: readonly unknown[]): Promise<void> {
