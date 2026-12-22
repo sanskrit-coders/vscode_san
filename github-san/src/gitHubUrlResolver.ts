@@ -69,43 +69,86 @@ export function findGitLocation(target: string): GitLocation | null {
   return null;
 }
 
+interface ResolvedHugoTarget {
+  readonly baseUrl: string;
+  readonly basePathname: string;
+  readonly subSegments: string[];
+  readonly isDirLike: boolean;
+}
+
+function extractBasePathname(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).pathname || '/';
+  } catch {
+    return '/';
+  }
+}
+
+function resolveHugoTarget(fsPath: string, options: { repoRoot?: string | null } = {}): ResolvedHugoTarget {
+  const normalized = path.resolve(fsPath);
+  const discovered = findHugoSiteRootAndBaseUrl(normalized);
+  let baseUrl: string;
+  let relSegments: string[];
+  if (discovered) {
+    baseUrl = discovered.baseUrl;
+    const rel = path.relative(discovered.siteRoot, normalized);
+    relSegments =
+      rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) ? rel.split(path.sep).filter(Boolean) : [];
+  } else {
+    const fallback = inferFallbackHugoSite(normalized, options.repoRoot);
+    baseUrl = fallback.baseUrl;
+    relSegments = fallback.relSegments;
+  }
+
+  const normBase = baseUrl.replace(/\/+$/, '') + '/';
+  const basePathname = extractBasePathname(normBase);
+  if (relSegments.length === 0) {
+    return { baseUrl: normBase, basePathname, subSegments: [], isDirLike: true };
+  }
+
+  const isDirOnDisk = isDirectorySafe(normalized);
+  const isFileOnDisk = isFileSafe(normalized);
+  const tree = relSegments[0] === 'content' || relSegments[0] === 'static' ? relSegments[0] : null;
+  let outSegments = tree ? relSegments.slice(1) : relSegments;
+  if (outSegments.length === 0) {
+    return { baseUrl: normBase, basePathname, subSegments: [], isDirLike: true };
+  }
+
+  if (tree === 'content' || (!discovered && tree === null)) {
+    const last = outSegments[outSegments.length - 1];
+    const lower = last.toLowerCase();
+    if (lower === '_index.md' || lower === 'index.md') {
+      outSegments = outSegments.slice(0, -1);
+      return { baseUrl: normBase, basePathname, subSegments: outSegments, isDirLike: true };
+    }
+    if (lower.endsWith('.md') && !isDirOnDisk && (tree === 'content' || lower !== 'readme.md')) {
+      outSegments = [...outSegments.slice(0, -1), last.slice(0, -3)];
+      return { baseUrl: normBase, basePathname, subSegments: outSegments, isDirLike: true };
+    }
+    const looksLikeDir = isDirOnDisk || (!isFileOnDisk && !path.extname(last));
+    return { baseUrl: normBase, basePathname, subSegments: outSegments, isDirLike: looksLikeDir };
+  }
+
+  const last = outSegments[outSegments.length - 1];
+  const looksLikeDir = isDirOnDisk || (!isFileOnDisk && !path.extname(last));
+  return { baseUrl: normBase, basePathname, subSegments: outSegments, isDirLike: looksLikeDir };
+}
+
 /**
  * Maps a local file/folder path to the root-relative Hugo URL form used by
- * `js_include` directives (see the website skill's include resolution rules):
- * the path is made relative to the `vishvAsa` org directory when present
- * (otherwise to the parent of `repoRoot`), prefixed with `/`, and `content/`
- * markdown files lose their `.md` suffix (`_index.md` collapses to its
- * directory), while `static/` paths keep their file name exactly.
+ * `js_include` directives and internal links: strips `content/` and `static/`,
+ * drops the repo prefix when the site deploys at domain root (e.g.
+ * `vishvAsa.github.io`, `rahaShTippanyaH`), and for `content/` strips `.md`
+ * (`_index.md` / `index.md` collapse to their directory), while `static/` paths
+ * keep their file name exactly.
  */
 export function toHugoIncludePath(fsPath: string, options: { repoRoot?: string | null } = {}): string {
-  const normalized = path.resolve(fsPath);
-  const segments = normalized.split(path.sep).filter(Boolean);
-
-  let body: string[];
-  const orgIndex = segments.indexOf('vishvAsa');
-  if (orgIndex >= 0 && orgIndex < segments.length - 1) {
-    body = segments.slice(orgIndex + 1);
-  } else if (options.repoRoot) {
-    const repoRoot = path.resolve(options.repoRoot);
-    const rel = path.relative(repoRoot, normalized);
-    const relSegments = rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) ? rel.split(path.sep).filter(Boolean) : [];
-    body = [path.basename(repoRoot), ...relSegments];
-  } else {
-    body = segments;
+  const { basePathname, subSegments } = resolveHugoTarget(fsPath, options);
+  const prefix = basePathname.replace(/\/+$/, '');
+  if (subSegments.length === 0) {
+    return prefix || '/';
   }
-
-  const treeIndex = body.findIndex((segment) => segment === 'content' || segment === 'static');
-  const tree = treeIndex >= 0 ? body[treeIndex] : null;
-  if (tree === 'content' && body.length > 0) {
-    const last = body[body.length - 1];
-    if (last === '_index.md' && body.length > 1) {
-      body = body.slice(0, -1);
-    } else if (last.toLowerCase().endsWith('.md')) {
-      body = [...body.slice(0, -1), last.slice(0, -3)];
-    }
-  }
-
-  return `/${body.join('/')}`;
+  return `${prefix}/${subSegments.join('/')}`;
 }
 
 const KNOWN_HUGO_ORG_DIRS = new Set([
@@ -213,52 +256,11 @@ function inferFallbackHugoSite(
  * `index.md` or folder -> `<baseURL>.../`, `static/.../file` -> `<baseURL>.../file`.
  */
 export function toHugoLiveUrl(fsPath: string, options: { repoRoot?: string | null } = {}): string {
-  const normalized = path.resolve(fsPath);
-  const discovered = findHugoSiteRootAndBaseUrl(normalized);
-  let baseUrl: string;
-  let relSegments: string[];
-  if (discovered) {
-    baseUrl = discovered.baseUrl;
-    const rel = path.relative(discovered.siteRoot, normalized);
-    relSegments =
-      rel && rel !== '..' && !rel.startsWith(`..${path.sep}`) ? rel.split(path.sep).filter(Boolean) : [];
-  } else {
-    const fallback = inferFallbackHugoSite(normalized, options.repoRoot);
-    baseUrl = fallback.baseUrl;
-    relSegments = fallback.relSegments;
+  const { baseUrl, subSegments, isDirLike } = resolveHugoTarget(fsPath, options);
+  if (subSegments.length === 0) {
+    return baseUrl;
   }
-
-  const normBase = baseUrl.replace(/\/+$/, '') + '/';
-  if (relSegments.length === 0) {
-    return normBase;
-  }
-
-  const isDirOnDisk = isDirectorySafe(normalized);
-  const isFileOnDisk = isFileSafe(normalized);
-  const tree = relSegments[0] === 'content' || relSegments[0] === 'static' ? relSegments[0] : null;
-  let outSegments = tree ? relSegments.slice(1) : relSegments;
-  if (outSegments.length === 0) {
-    return normBase;
-  }
-
-  if (tree === 'content' || (!discovered && tree === null)) {
-    const last = outSegments[outSegments.length - 1];
-    const lower = last.toLowerCase();
-    if (lower === '_index.md' || lower === 'index.md') {
-      outSegments = outSegments.slice(0, -1);
-      return outSegments.length === 0 ? normBase : `${normBase}${encodePathSegments(outSegments.join('/'))}/`;
-    }
-    if (lower.endsWith('.md') && !isDirOnDisk && (tree === 'content' || lower !== 'readme.md')) {
-      outSegments = [...outSegments.slice(0, -1), last.slice(0, -3)];
-      return `${normBase}${encodePathSegments(outSegments.join('/'))}/`;
-    }
-    const looksLikeDir = isDirOnDisk || (!isFileOnDisk && !path.extname(last));
-    return `${normBase}${encodePathSegments(outSegments.join('/'))}${looksLikeDir ? '/' : ''}`;
-  }
-
-  const last = outSegments[outSegments.length - 1];
-  const looksLikeDir = isDirOnDisk || (!isFileOnDisk && !path.extname(last));
-  return `${normBase}${encodePathSegments(outSegments.join('/'))}${looksLikeDir ? '/' : ''}`;
+  return `${baseUrl}${encodePathSegments(subSegments.join('/'))}${isDirLike ? '/' : ''}`;
 }
 
 /**

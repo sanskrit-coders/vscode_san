@@ -119,23 +119,40 @@ test('resolveGithubUrl resolves files, directories, and line anchors inside repo
   }
 });
 
-test('toHugoIncludePath renders js_include urls for content and static trees', () => {
-  const base = '/home/vvasuki/gitland/vishvAsa/rAmAnujIyam';
+test('toHugoIncludePath renders Hugo urls without content/static prefixes or root org-site repo prefix', () => {
+  const base = '/virtual/vishvAsa/rAmAnujIyam';
   assert.equal(
     toHugoIncludePath(`${base}/content/tattvam/venkaTa-nAtha-shAkhA/vishvAsaH/prameyAH/jIvAnAM_sheShatvam.md`),
-    '/rAmAnujIyam/content/tattvam/venkaTa-nAtha-shAkhA/vishvAsaH/prameyAH/jIvAnAM_sheShatvam',
+    '/rAmAnujIyam/tattvam/venkaTa-nAtha-shAkhA/vishvAsaH/prameyAH/jIvAnAM_sheShatvam',
   );
   assert.equal(
     toHugoIncludePath(`${base}/static/tattvam/venkaTa-nAtha-shAkhA/vishvAsaH/prameyAH/jIvAnAM_sheShatvam.md`),
-    '/rAmAnujIyam/static/tattvam/venkaTa-nAtha-shAkhA/vishvAsaH/prameyAH/jIvAnAM_sheShatvam.md',
+    '/rAmAnujIyam/tattvam/venkaTa-nAtha-shAkhA/vishvAsaH/prameyAH/jIvAnAM_sheShatvam.md',
   );
-  assert.equal(toHugoIncludePath(`${base}/content/tattvam/_index.md`), '/rAmAnujIyam/content/tattvam');
-  assert.equal(toHugoIncludePath(`${base}/content/tattvam`), '/rAmAnujIyam/content/tattvam');
-  assert.equal(toHugoIncludePath(`${base}/content/img/logo.png`), '/rAmAnujIyam/content/img/logo.png');
+  assert.equal(toHugoIncludePath(`${base}/content/tattvam/_index.md`), '/rAmAnujIyam/tattvam');
+  assert.equal(toHugoIncludePath(`${base}/content/tattvam`), '/rAmAnujIyam/tattvam');
+  assert.equal(toHugoIncludePath(`${base}/content/img/logo.png`), '/rAmAnujIyam/img/logo.png');
   assert.equal(toHugoIncludePath(`${base}/config.toml`), '/rAmAnujIyam/config.toml');
   assert.equal(
     toHugoIncludePath('/somewhere/myrepo/content/a/b.md', { repoRoot: '/somewhere/myrepo' }),
-    '/myrepo/content/a/b',
+    '/myrepo/a/b',
+  );
+  // Root org-site repos (e.g. vishvAsa.github.io, rahaShTippanyaH) omit both repo and content/static prefixes.
+  assert.equal(
+    toHugoIncludePath('/virtual/vishvAsa/vishvAsa.github.io/content/conversations/YT/ten-vaDa-kalais/2026-05-26_ahobila-AchAryas-tenkalai-lies.md'),
+    '/conversations/YT/ten-vaDa-kalais/2026-05-26_ahobila-AchAryas-tenkalai-lies',
+  );
+  assert.equal(
+    toHugoIncludePath('/virtual/vishvAsa/vishvAsa.github.io/static/images/logo.png'),
+    '/images/logo.png',
+  );
+  assert.equal(
+    toHugoIncludePath('/virtual/vishvAsa/vishvAsa.github.io/content/_index.md'),
+    '/',
+  );
+  assert.equal(
+    toHugoIncludePath('/virtual/vishvAsa/rahaShTippanyaH/content/vyApAraH/meSha/index.md'),
+    '/vyApAraH/meSha',
   );
 });
 
@@ -181,6 +198,10 @@ test('toHugoLiveUrl resolves live site URLs from config.toml baseURL and fallbac
   assert.equal(
     toHugoLiveUrl('/virtual/vishvAsa/rahaShTippanyaH/content/vyApAraH/meSha/index.md'),
     'https://agnirahas.bitbucket.io/vyApAraH/meSha/',
+  );
+  assert.equal(
+    toHugoLiveUrl('/virtual/vishvAsa/vishvAsa.github.io/content/conversations/YT/ten-vaDa-kalais/2026-05-26_ahobila-AchAryas-tenkalai-lies.md'),
+    'https://vishvAsa.github.io/conversations/YT/ten-vaDa-kalais/2026-05-26_ahobila-AchAryas-tenkalai-lies/',
   );
   assert.equal(
     toHugoLiveUrl('/virtual/vishvAsa/vishvAsa.github.io/content/about.md'),
