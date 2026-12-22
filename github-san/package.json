@@ -2,7 +2,7 @@
   "name": "github-san",
   "displayName": "Github-san tools",
   "description": "Open files and folders inside Git submodules, worktrees, and multi-root repositories on GitHub, auto-push ahead Git submodules silently when push.recurseSubmodules is unset (or enable global push.recurseSubmodules=on-demand and pre-push hook), and launch Sanskrit-aware diffs with diff_san (pip install local-diff-san; see https://github.com/sanskrit-coders/diff_san/blob/master/local_diff/README.md).",
-  "version": "1.19.10",
+  "version": "1.19.11",
   "publisher": "sanskrit-coders",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -656,6 +656,11 @@
           "default": true,
           "description": "Provide VS Code folding ranges for <details>...</details> blocks in Markdown files (including blocks with blank lines and nested blocks)."
         },
+        "githubSan.syncMarkdownPreviewFontSize": {
+          "type": "boolean",
+          "default": true,
+          "description": "Keep VS Code's Markdown preview pane font size (markdown.preview.fontSize) matched to editor.fontSize."
+        },
         "githubSan.fileHistoryFollowActiveEditor": {
           "type": "boolean",
           "default": true,
@@ -685,7 +690,7 @@
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile",
     "test": "node --test out/test/*.test.js",
-    "package": "npm run compile && mkdir -p build && npx --yes @vscode/vsce@2.28.0 package --no-dependencies -o build/github-san-1.19.10.vsix"
+    "package": "npm run compile && mkdir -p build && npx --yes @vscode/vsce@2.28.0 package --no-dependencies -o build/github-san-1.19.11.vsix"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

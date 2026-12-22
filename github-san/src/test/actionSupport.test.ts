@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { extractFilePaths, toLineRange } from '../actionSupport';
+import { computeSyncedPreviewFontSize, extractFilePaths, toLineRange } from '../actionSupport';
 
 test('extractFilePaths handles explorer single, multi-select, SCM, editor, and palette invocations', () => {
   const editor = {
@@ -79,4 +79,13 @@ test('toLineRange converts 0-based selections and trims trailing whole-line newl
     toLineRange({ startLine: 4, startCharacter: 0, endLine: 7, endCharacter: 5 }),
     { oneBasedStart: 5, oneBasedEnd: 8 },
   );
+});
+
+test('computeSyncedPreviewFontSize syncs editor.fontSize to markdown.preview.fontSize when needed', () => {
+  assert.equal(computeSyncedPreviewFontSize(25, 14), 25);
+  assert.equal(computeSyncedPreviewFontSize(25, undefined), 25);
+  assert.equal(computeSyncedPreviewFontSize(25, 25), null);
+  assert.equal(computeSyncedPreviewFontSize(0, 14), null);
+  assert.equal(computeSyncedPreviewFontSize(Number.NaN, 14), null);
+  assert.equal(computeSyncedPreviewFontSize(undefined, 14), null);
 });

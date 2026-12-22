@@ -94,6 +94,23 @@ export function toLineRange(selection: SelectionLike): LineRange {
   };
 }
 
+/**
+ * Returns the target `markdown.preview.fontSize` when it should be synced to
+ * `editor.fontSize`, or `null` if no update is needed (or input is invalid).
+ */
+export function computeSyncedPreviewFontSize(
+  editorFontSize: unknown,
+  currentPreviewFontSize: unknown,
+): number | null {
+  if (typeof editorFontSize !== 'number' || !Number.isFinite(editorFontSize) || editorFontSize <= 0) {
+    return null;
+  }
+  if (typeof currentPreviewFontSize === 'number' && currentPreviewFontSize === editorFontSize) {
+    return null;
+  }
+  return editorFontSize;
+}
+
 function unwrapUri(candidate: unknown): UriLike | null {
   if (!candidate || typeof candidate !== 'object') {
     return null;

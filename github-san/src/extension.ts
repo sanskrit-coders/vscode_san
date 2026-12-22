@@ -4,6 +4,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import {
   ActiveEditorContextLike,
+  computeSyncedPreviewFontSize,
   extractFilePaths,
   toLineRange,
 } from './actionSupport';
@@ -465,6 +466,38 @@ export function activate(context: vscode.ExtensionContext): void {
   );
 
   void setupGitExtensionIntegration(context, activeExtensionPushes);
+  void syncMarkdownPreviewFontSize();
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (
+        event.affectsConfiguration('editor.fontSize') ||
+        event.affectsConfiguration('githubSan.syncMarkdownPreviewFontSize')
+      ) {
+        void syncMarkdownPreviewFontSize();
+      }
+    }),
+  );
+}
+
+async function syncMarkdownPreviewFontSize(): Promise<void> {
+  const enabled = vscode.workspace
+    .getConfiguration('githubSan')
+    .get<boolean>('syncMarkdownPreviewFontSize', true);
+  if (!enabled) {
+    return;
+  }
+  const editorFontSize = vscode.workspace.getConfiguration('editor').get<number>('fontSize');
+  const previewConfig = vscode.workspace.getConfiguration('markdown.preview');
+  const currentPreviewFontSize = previewConfig.get<number>('fontSize');
+  const targetSize = computeSyncedPreviewFontSize(editorFontSize, currentPreviewFontSize);
+  if (targetSize === null) {
+    return;
+  }
+  try {
+    await previewConfig.update('fontSize', targetSize, vscode.ConfigurationTarget.Global);
+  } catch (err) {
+    console.warn('github-san: failed to sync markdown.preview.fontSize', err);
+  }
 }
 
 export function deactivate(): void {
