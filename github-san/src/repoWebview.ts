@@ -145,11 +145,13 @@ textarea { resize: vertical; min-height: 52px; line-height: 1.4; }
 .inscope { color: var(--vscode-textLink-foreground); font-size: 11px; }
 `;
 
+const WHEEL_ZOOM_JS = '(function(){let Z=1;function apply(n){Z=Math.min(3,Math.max(0.5,Math.round(n*10)/10));if(document.documentElement&&document.documentElement.style){document.documentElement.style.zoom=String(Z);}}window.addEventListener("wheel",ev=>{if(!ev||!(ev.ctrlKey||ev.metaKey)||!ev.deltaY)return;if(typeof ev.preventDefault==="function")ev.preventDefault();apply(Z+(ev.deltaY<0?0.1:-0.1));},{passive:false,capture:true});window.addEventListener("keydown",ev=>{if(ev&&(ev.ctrlKey||ev.metaKey)&&!ev.altKey&&!ev.shiftKey&&ev.key==="0"){if(typeof ev.preventDefault==="function")ev.preventDefault();apply(1);}},{capture:true});})();';
+
 function pageShell(nonce: string, cspSource: string, body: string, script: string): string {
   return '<!DOCTYPE html><html><head><meta charset="utf-8">'
     + `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">`
     + `<style>${SHARED_CSS}</style></head><body>${body}`
-    + `<script nonce="${nonce}">${script}</script></body></html>`;
+    + `<script nonce="${nonce}">${WHEEL_ZOOM_JS}${script}</script></body></html>`;
 }
 
 const RUN_CMD = "function runCmd(c,a){vscode.postMessage({cmd:\"runCommand\",command:c,args:a||[]});}";

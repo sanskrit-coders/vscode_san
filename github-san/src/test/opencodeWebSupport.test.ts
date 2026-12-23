@@ -13,6 +13,7 @@ import {
   buildFontScaleStyle,
   buildModelSeedScript,
   buildModelSeedScriptBody,
+  buildWheelZoomScriptBody,
   computeScriptSha256,
   createSession,
   getFreePort,
@@ -346,9 +347,13 @@ test('startOpencodeWebProxy injects seed into HTML and updates CSP while passing
     assert.match(body, /opencode-san-model-seed/);
     assert.match(body, /antigravity-gemini-4-hydrogen-xhigh/);
     assert.match(body, /<style id="opencode-san-font-scale">html\{zoom:1\.7857;/);
+    assert.match(body, /<script id="opencode-san-wheel-zoom">/);
     const expectedCsp = addScriptSha256ToCsp(
-      "default-src 'self'; script-src 'self' 'sha256-upstream'",
-      buildModelSeedScriptBody(seed),
+      addScriptSha256ToCsp(
+        "default-src 'self'; script-src 'self' 'sha256-upstream'",
+        buildModelSeedScriptBody(seed),
+      ),
+      buildWheelZoomScriptBody(25),
     );
     assert.equal(htmlResp.headers.get('content-security-policy'), expectedCsp);
 

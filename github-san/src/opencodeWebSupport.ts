@@ -563,6 +563,24 @@ export function addScriptSha256ToCsp(csp: string | string[], scriptBody: string)
   return Array.isArray(csp) ? csp.map(patchOne) : patchOne(csp);
 }
 
+export function buildWheelZoomScriptBody(baseFontSize?: number): string {
+  const initScale =
+    typeof baseFontSize === 'number' && Number.isFinite(baseFontSize) && baseFontSize > 0
+      ? Math.min(4, Math.max(0.5, baseFontSize / OPENCODE_BASE_FONT_SIZE))
+      : 1;
+  const initZ = Number(initScale.toFixed(4));
+  return (
+    `(function(){var base=${initZ},z=base;` +
+    `function apply(next){z=Math.min(4,Math.max(0.5,Math.round(next*100)/100));` +
+    `var s=document.getElementById("opencode-san-font-scale");` +
+    `if(!s){s=document.createElement("style");s.id="opencode-san-font-scale";(document.head||document.documentElement).appendChild(s);}` +
+    `s.textContent="html{zoom:"+z+";width:calc(100vw / "+z+");height:calc(100vh / "+z+");}body{width:100%;height:100%;}.h-dvh,.h-screen{height:100%!important;}.min-h-dvh,.min-h-screen{min-height:100%!important;}.w-screen{width:100%!important;}";}` +
+    `window.addEventListener("wheel",function(ev){if(!ev||!(ev.ctrlKey||ev.metaKey)||!ev.deltaY)return;ev.preventDefault();apply(z+(ev.deltaY<0?0.1:-0.1));},{passive:false,capture:true});` +
+    `window.addEventListener("keydown",function(ev){if(ev&&(ev.ctrlKey||ev.metaKey)&&!ev.altKey&&!ev.shiftKey&&ev.key==="0"){ev.preventDefault();apply(base);}},{capture:true});` +
+    `})();`
+  );
+}
+
 export function buildFontScaleStyle(fontSize: number | undefined): string {
   if (typeof fontSize !== 'number' || !Number.isFinite(fontSize) || fontSize <= 0) {
     return '';
@@ -694,18 +712,34 @@ export async function startOpencodeWebProxy(
           const seed = getModelSeed();
           const fontSize = getFontSize?.();
           const hasHead = /<head\b[^>]*>/i.test(html);
-          const injected = injectSeedIntoHtml(html, seed, fontSize);
+          let injected = injectSeedIntoHtml(html, seed, fontSize);
+          const zoomBody = buildWheelZoomScriptBody(fontSize);
+          if (hasHead) {
+            const zoomTag = `<script id="opencode-san-wheel-zoom">${zoomBody}</script>`;
+            const headClose = /<\/head\s*>/i.exec(injected);
+            if (headClose) {
+              injected = `${injected.slice(0, headClose.index)}${zoomTag}${injected.slice(headClose.index)}`;
+            } else {
+              const headOpen = /<head\b[^>]*>/i.exec(injected);
+              if (headOpen) {
+                const pos = headOpen.index + headOpen[0].length;
+                injected = `${injected.slice(0, pos)}${zoomTag}${injected.slice(pos)}`;
+              }
+            }
+          }
           const outHeaders: http.OutgoingHttpHeaders = { ...upstreamRes.headers };
           delete outHeaders['content-length'];
           delete outHeaders['content-encoding'];
           delete outHeaders['transfer-encoding'];
           outHeaders['cache-control'] = 'no-store';
           const csp = outHeaders['content-security-policy'];
-          if (seed && hasHead && csp !== undefined) {
-            outHeaders['content-security-policy'] = addScriptSha256ToCsp(
-              typeof csp === 'number' ? String(csp) : csp,
-              buildModelSeedScriptBody(seed),
-            );
+          if (hasHead && csp !== undefined) {
+            let nextCsp = typeof csp === 'number' ? String(csp) : csp;
+            if (seed) {
+              nextCsp = addScriptSha256ToCsp(nextCsp, buildModelSeedScriptBody(seed));
+            }
+            nextCsp = addScriptSha256ToCsp(nextCsp, zoomBody);
+            outHeaders['content-security-policy'] = nextCsp;
           }
           const buf = Buffer.from(injected, 'utf8');
           outHeaders['content-length'] = String(buf.length);
