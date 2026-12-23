@@ -11,6 +11,11 @@ import {
 import { fetchAndIntegrateRemote } from './submodulePushSupport';
 import { FileCommit, getFileContentAtCommit, listSyncCommits } from './gitHistorySupport';
 import {
+  formatFailureSummary,
+  hasFailures,
+  pushPendingSubmodules,
+} from './submodulePushSupport';
+import {
   buildCommitSummary,
   buildRepoTree,
   discoverRepos,
@@ -816,6 +821,125 @@ export class RepoScopeController implements vscode.Disposable {
     }
     await this.refreshStatuses();
     await refreshBuiltInGitRepo(repoRoot);
+  }
+
+  /** Push one repository (including ahead submodules bottom-up). */
+  async pushRepo(repoRoot: string): Promise<void> {
+    const name = path.basename(repoRoot);
+    try {
+      let pushed = false;
+      await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: `Pushing ${name}`, cancellable: true },
+        async (progress, token) => {
+          const isCancelled = (): boolean => token.isCancellationRequested;
+          const fresh = await inspectRepoCommitState(repoRoot);
+          if (fresh.aheadCount > 0 || fresh.needsInitialPush) {
+            progress.report({ message: `Pushing ${name}...` });
+            await pushRepoAndSubmodules(repoRoot, fresh, {
+              isCancelled,
+              onProgress: (msg) => progress.report({ message: msg }),
+            });
+            pushed = true;
+          } else {
+            const subRes = await pushPendingSubmodules(repoRoot, {
+              mode: 'always',
+              isCancelled,
+              onProgress: (msg) => progress.report({ message: msg }),
+            });
+            if (hasFailures(subRes)) {
+              throw new Error(formatFailureSummary(subRes));
+            }
+            pushed = subRes.pushedSubmodules.length > 0;
+          }
+        },
+      ).then(undefined, (err: unknown) => {
+        const detail = err instanceof Error ? err.message : String(err);
+        if (!/cancelled/i.test(detail)) {
+          throw new Error(detail);
+        }
+      });
+      vscode.window.showInformationMessage(pushed ? `Pushed ${name}.` : `Nothing to push in ${name}.`);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      await showErrorWithRetry(`Push failed in ${name}: ${detail}`, () => void this.pushRepo(repoRoot));
+    }
+    await this.refreshStatuses();
+    await refreshBuiltInGitRepo(repoRoot);
+  }
+
+  /** Pull, push, or sync every repository under `fsPath` bottom-up. */
+  async runUnder(fsPath: string, action: 'pull' | 'push' | 'sync'): Promise<void> {
+    const targets = this.repos
+      .filter((r) => isUnderScope(r, fsPath))
+      .sort((a, b) => depthOf(b) - depthOf(a));
+    if (targets.length === 0) {
+      vscode.window.showInformationMessage('No repositories found under this folder.');
+      return;
+    }
+    if (targets.length === 1) {
+      if (action === 'pull') return this.pullRepo(targets[0]);
+      if (action === 'push') return this.pushRepo(targets[0]);
+      return this.syncRepo(targets[0]);
+    }
+    const verb = action === 'pull' ? 'Pulling' : action === 'push' ? 'Pushing' : 'Syncing';
+    const doneVerb = action === 'pull' ? 'Pulled' : action === 'push' ? 'Pushed' : 'Synced';
+    const failed: string[] = [];
+    let succeeded = 0;
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `${verb} ${targets.length} repo(s) under ${path.basename(fsPath)}`,
+        cancellable: true,
+      },
+      async (progress, token) => {
+        const isCancelled = (): boolean => token.isCancellationRequested;
+        for (const repoRoot of targets) {
+          if (isCancelled()) {
+            throw new Error(`${verb} cancelled.`);
+          }
+          const name = path.basename(repoRoot);
+          progress.report({ message: `${verb} ${name}...` });
+          try {
+            if (action === 'pull' || action === 'sync') {
+              await fetchAndIntegrateRemote(repoRoot, {
+                onProgress: (msg) => progress.report({ message: `${name}: ${msg}` }),
+                isCancelled,
+              });
+            }
+            if (action === 'push' || action === 'sync') {
+              const fresh = await inspectRepoCommitState(repoRoot);
+              if (fresh.aheadCount > 0 || fresh.needsInitialPush) {
+                await pushRepoAndSubmodules(repoRoot, fresh, { isCancelled });
+              }
+            }
+            succeeded += 1;
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            if (/cancelled/i.test(detail)) {
+              throw new Error(detail);
+            }
+            failed.push(`${name}: ${detail}`);
+          }
+        }
+      },
+    ).then(undefined, (err: unknown) => {
+      const detail = err instanceof Error ? err.message : String(err);
+      if (!/cancelled/i.test(detail)) {
+        failed.push(detail);
+      }
+    });
+    if (failed.length > 0) {
+      await showErrorWithRetry(
+        `${verb} finished with ${failed.length} failure(s): ${failed.slice(0, 3).join('; ')}${failed.length > 3 ? '…' : ''}`,
+        () => void this.runUnder(fsPath, action),
+      );
+    } else {
+      vscode.window.showInformationMessage(`${doneVerb} ${succeeded} repo(s) under ${path.basename(fsPath)}.`);
+    }
+    await this.refreshStatuses();
+    for (const repoRoot of targets) {
+      await refreshBuiltInGitRepo(repoRoot);
+    }
   }
 
   /** Sync one repository: pull the upstream, then push anything ahead. */

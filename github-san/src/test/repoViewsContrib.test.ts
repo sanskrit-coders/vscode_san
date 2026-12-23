@@ -36,6 +36,7 @@ test('repository and changes views are webviews in the source control container'
     'githubSan.scopeCommitPush',
     'githubSan.syncRepo',
     'githubSan.pullRepo',
+    'githubSan.pushRepo',
     'githubSan.expandAllRepos',
     'githubSan.collapseAllRepos',
     'githubSan.findRepo',

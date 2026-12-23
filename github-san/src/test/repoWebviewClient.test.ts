@@ -164,6 +164,87 @@ test('repositories webview renders, scopes, filters, and runs commands', () => {
     command: 'githubSan.syncRepo',
     args: [{ repoRoot: '/ws/a' }],
   });
+
+  // Clicking the push button posts githubSan.pushRepo with the repo root.
+  btn.getAttribute = () => 'push';
+  for (const fn of h.els.rows.listeners.click ?? []) {
+    fn({ target, stopPropagation: () => undefined });
+  }
+  assert.deepEqual(h.posted[h.posted.length - 1], {
+    cmd: 'runCommand',
+    command: 'githubSan.pushRepo',
+    args: [{ repoRoot: '/ws/a' }],
+  });
+
+  // Right-click on a repo row offers Pull, Push, and Sync context actions.
+  const ctxBtns: FakeEl[] = [];
+  const ctxEl = makeEl({
+    querySelectorAll: (sel: string): FakeEl[] => {
+      if (sel !== 'button') return [];
+      ctxBtns.length = 0;
+      for (const m of ctxEl.innerHTML.matchAll(/<button data-i="(\d+)">([^<]*)<\/button>/g)) {
+        const idx = m[1];
+        const label = m[2];
+        ctxBtns.push(makeEl({ textContent: label, getAttribute: (n) => (n === 'data-i' ? idx : null) }));
+      }
+      return ctxBtns;
+    },
+  });
+  h.els.ctx = ctxEl;
+  const repoTarget = makeEl();
+  repoTarget.closest = (sel: string): FakeEl | null => (sel === '[data-fs]' ? row : null);
+  for (const fn of h.els.rows.listeners.contextmenu ?? []) {
+    fn({ clientX: 15, clientY: 25, target: repoTarget, preventDefault: () => undefined });
+  }
+  assert.match(ctxEl.innerHTML, />Pull</);
+  assert.match(ctxEl.innerHTML, />Push</);
+  assert.match(ctxEl.innerHTML, />Sync \(Pull, then Push\)</);
+
+  for (const [label, command] of [
+    ['Pull', 'githubSan.pullRepo'],
+    ['Push', 'githubSan.pushRepo'],
+    ['Sync (Pull, then Push)', 'githubSan.syncRepo'],
+  ] as const) {
+    for (const fn of h.els.rows.listeners.contextmenu ?? []) {
+      fn({ clientX: 15, clientY: 25, target: repoTarget, preventDefault: () => undefined });
+    }
+    const actionBtn = ctxBtns.find((b) => b.textContent === label);
+    assert.ok(actionBtn, `expected ${label} button in repo context menu`);
+    for (const fn of actionBtn.listeners.click ?? []) {
+      fn();
+    }
+    assert.deepEqual(h.posted[h.posted.length - 1], {
+      cmd: 'runCommand',
+      command,
+      args: [{ repoRoot: '/ws/a' }],
+    });
+  }
+
+  // Right-click on a folder row offers Pull/Push/Sync All Under Here using fsPath.
+  const dirRow = makeEl();
+  dirRow.getAttribute = (name: string): string | null =>
+    name === 'data-fs' ? '/ws/g' : name === 'data-kind' ? 'dir' : null;
+  const dirTarget = makeEl();
+  dirTarget.closest = (sel: string): FakeEl | null => (sel === '[data-fs]' ? dirRow : null);
+  for (const [label, command] of [
+    ['Pull All Under Here', 'githubSan.pullRepo'],
+    ['Push All Under Here', 'githubSan.pushRepo'],
+    ['Sync All Under Here', 'githubSan.syncRepo'],
+  ] as const) {
+    for (const fn of h.els.rows.listeners.contextmenu ?? []) {
+      fn({ clientX: 15, clientY: 25, target: dirTarget, preventDefault: () => undefined });
+    }
+    const actionBtn = ctxBtns.find((b) => b.textContent === label);
+    assert.ok(actionBtn, `expected ${label} button in dir context menu`);
+    for (const fn of actionBtn.listeners.click ?? []) {
+      fn();
+    }
+    assert.deepEqual(h.posted[h.posted.length - 1], {
+      cmd: 'runCommand',
+      command,
+      args: [{ fsPath: '/ws/g' }],
+    });
+  }
 });
 
 test('changes webview prefills the message, renders trees, and commits', () => {

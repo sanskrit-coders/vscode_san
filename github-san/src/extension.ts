@@ -343,21 +343,65 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('githubSan.resetCommitMessage', async () => {
       repoScopeController?.resetCommitMessage();
     }),
-    vscode.commands.registerCommand('githubSan.syncRepo', async (node?: { repoRoot?: string }) => {
-      const root = node?.repoRoot ?? activeEditorRepoRoot();
-      if (!root || !repoScopeController) {
+    vscode.commands.registerCommand('githubSan.syncRepo', async (node?: { repoRoot?: string; fsPath?: string }) => {
+      if (!repoScopeController) {
+        vscode.window.showWarningMessage('Select a repository first.');
+        return;
+      }
+      if (node?.repoRoot) {
+        await repoScopeController.syncRepo(node.repoRoot);
+        return;
+      }
+      if (node?.fsPath) {
+        await repoScopeController.runUnder(node.fsPath, 'sync');
+        return;
+      }
+      const root = activeEditorRepoRoot();
+      if (!root) {
         vscode.window.showWarningMessage('Select a repository first.');
         return;
       }
       await repoScopeController.syncRepo(root);
     }),
-    vscode.commands.registerCommand('githubSan.pullRepo', async (node?: { repoRoot?: string }) => {
-      const root = node?.repoRoot ?? activeEditorRepoRoot();
-      if (!root || !repoScopeController) {
+    vscode.commands.registerCommand('githubSan.pullRepo', async (node?: { repoRoot?: string; fsPath?: string }) => {
+      if (!repoScopeController) {
+        vscode.window.showWarningMessage('Select a repository first.');
+        return;
+      }
+      if (node?.repoRoot) {
+        await repoScopeController.pullRepo(node.repoRoot);
+        return;
+      }
+      if (node?.fsPath) {
+        await repoScopeController.runUnder(node.fsPath, 'pull');
+        return;
+      }
+      const root = activeEditorRepoRoot();
+      if (!root) {
         vscode.window.showWarningMessage('Select a repository first.');
         return;
       }
       await repoScopeController.pullRepo(root);
+    }),
+    vscode.commands.registerCommand('githubSan.pushRepo', async (node?: { repoRoot?: string; fsPath?: string }) => {
+      if (!repoScopeController) {
+        vscode.window.showWarningMessage('Select a repository first.');
+        return;
+      }
+      if (node?.repoRoot) {
+        await repoScopeController.pushRepo(node.repoRoot);
+        return;
+      }
+      if (node?.fsPath) {
+        await repoScopeController.runUnder(node.fsPath, 'push');
+        return;
+      }
+      const root = activeEditorRepoRoot();
+      if (!root) {
+        vscode.window.showWarningMessage('Select a repository first.');
+        return;
+      }
+      await repoScopeController.pushRepo(root);
     }),
     vscode.commands.registerCommand(
       'githubSan.openRepoChange',
