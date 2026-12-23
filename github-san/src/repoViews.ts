@@ -7,6 +7,7 @@ import {
   inspectRepoCommitState,
   pushRepoAndSubmodules,
   stageAndCommit,
+  syncRepoWithAutoCommit,
 } from './commitPushSupport';
 import { fetchAndIntegrateRemote } from './submodulePushSupport';
 import { FileCommit, getFileContentAtCommit, listSyncCommits } from './gitHistorySupport';
@@ -817,7 +818,23 @@ export class RepoScopeController implements vscode.Disposable {
       vscode.window.showInformationMessage(`Pulled ${name}.`);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      await showErrorWithRetry(`Pull failed in ${name}: ${detail}`, () => void this.pullRepo(repoRoot));
+      if (/uncommitted changes/i.test(detail)) {
+        const picked = await vscode.window.showErrorMessage(
+          `Pull failed in ${name}: ${detail}`,
+          'Commit & Sync',
+          'Retry',
+        );
+        if (picked === 'Commit & Sync') {
+          void this.syncRepo(repoRoot);
+          return;
+        }
+        if (picked === 'Retry') {
+          void this.pullRepo(repoRoot);
+          return;
+        }
+      } else {
+        await showErrorWithRetry(`Pull failed in ${name}: ${detail}`, () => void this.pullRepo(repoRoot));
+      }
     }
     await this.refreshStatuses();
     await refreshBuiltInGitRepo(repoRoot);
@@ -900,16 +917,23 @@ export class RepoScopeController implements vscode.Disposable {
           const name = path.basename(repoRoot);
           progress.report({ message: `${verb} ${name}...` });
           try {
-            if (action === 'pull' || action === 'sync') {
-              await fetchAndIntegrateRemote(repoRoot, {
+            if (action === 'sync') {
+              await syncRepoWithAutoCommit(repoRoot, {
                 onProgress: (msg) => progress.report({ message: `${name}: ${msg}` }),
                 isCancelled,
               });
-            }
-            if (action === 'push' || action === 'sync') {
-              const fresh = await inspectRepoCommitState(repoRoot);
-              if (fresh.aheadCount > 0 || fresh.needsInitialPush) {
-                await pushRepoAndSubmodules(repoRoot, fresh, { isCancelled });
+            } else {
+              if (action === 'pull') {
+                await fetchAndIntegrateRemote(repoRoot, {
+                  onProgress: (msg) => progress.report({ message: `${name}: ${msg}` }),
+                  isCancelled,
+                });
+              }
+              if (action === 'push') {
+                const fresh = await inspectRepoCommitState(repoRoot);
+                if (fresh.aheadCount > 0 || fresh.needsInitialPush) {
+                  await pushRepoAndSubmodules(repoRoot, fresh, { isCancelled });
+                }
               }
             }
             succeeded += 1;
@@ -942,27 +966,19 @@ export class RepoScopeController implements vscode.Disposable {
     }
   }
 
-  /** Sync one repository: pull the upstream, then push anything ahead. */
+  /** Sync one repository: auto-commit any dirty changes, pull upstream, then push. */
   async syncRepo(repoRoot: string): Promise<void> {
     const name = path.basename(repoRoot);
     try {
+      let syncRes: { committed: boolean; commitMessage?: string } = { committed: false };
       await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: `Syncing ${name}`, cancellable: true },
         async (progress, token) => {
           const isCancelled = (): boolean => token.isCancellationRequested;
-          progress.report({ message: `Pulling ${name}...` });
-          await fetchAndIntegrateRemote(repoRoot, {
+          syncRes = await syncRepoWithAutoCommit(repoRoot, {
             onProgress: (msg) => progress.report({ message: msg }),
             isCancelled,
           });
-          if (isCancelled()) {
-            throw new Error('Sync cancelled.');
-          }
-          const fresh = await inspectRepoCommitState(repoRoot);
-          if (fresh.aheadCount > 0 || fresh.needsInitialPush) {
-            progress.report({ message: `Pushing ${name}...` });
-            await pushRepoAndSubmodules(repoRoot, fresh, { isCancelled });
-          }
         },
       ).then(undefined, (err: unknown) => {
         const detail = err instanceof Error ? err.message : String(err);
@@ -970,7 +986,11 @@ export class RepoScopeController implements vscode.Disposable {
           throw new Error(detail);
         }
       });
-      vscode.window.showInformationMessage(`Synced ${name}.`);
+      vscode.window.showInformationMessage(
+        syncRes.committed && syncRes.commitMessage
+          ? `Committed ("${syncRes.commitMessage}") & synced ${name}.`
+          : `Synced ${name}.`,
+      );
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       await showErrorWithRetry(`Sync failed in ${name}: ${detail}`, () => void this.syncRepo(repoRoot));

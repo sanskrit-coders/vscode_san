@@ -354,6 +354,68 @@ export async function pushRepoAndSubmodules(
   return { pushedSubmodules: pushResult.pushedSubmodules };
 }
 
+export interface SyncRepoResult {
+  readonly committed: boolean;
+  readonly commitMessage?: string;
+  readonly integrated: boolean;
+  readonly pushed: boolean;
+}
+
+/**
+ * Syncs `repoRoot`: if the working tree has uncommitted changes, commits them
+ * with an auto-generated message first so `fetchAndIntegrateRemote` can rebase
+ * cleanly over new remote commits, then pushes any ahead commits.
+ */
+export async function syncRepoWithAutoCommit(
+  repoRoot: string,
+  options: CommitAndPushOptions = {},
+): Promise<SyncRepoResult> {
+  let committed = false;
+  let commitMessage: string | undefined;
+
+  const pre = await inspectRepoCommitState(repoRoot, options.env);
+  if (pre.hasChanges) {
+    commitMessage = pre.suggestedCommitMessage || `Update ${path.basename(repoRoot)}`;
+    const first = await stageAndCommit(repoRoot, commitMessage, options);
+    committed = first.committed;
+    // If staged changes were committed separately while unstaged/untracked files
+    // also existed, commit the rest so rebase sees a clean tree.
+    const afterFirst = await inspectRepoCommitState(repoRoot, options.env);
+    if (afterFirst.hasChanges) {
+      const restMsg = afterFirst.suggestedCommitMessage || `Update ${path.basename(repoRoot)}`;
+      const second = await stageAndCommit(repoRoot, restMsg, options);
+      committed = committed || second.committed;
+      commitMessage = commitMessage ? `${commitMessage}; ${restMsg}` : restMsg;
+    }
+  }
+
+  if (options.isCancelled?.()) {
+    throw new Error('Sync cancelled.');
+  }
+
+  options.onProgress?.(`Pulling ${path.basename(repoRoot)}...`);
+  const integ = await fetchAndIntegrateRemote(repoRoot, options);
+
+  if (options.isCancelled?.()) {
+    throw new Error('Sync cancelled.');
+  }
+
+  let pushed = false;
+  const fresh = await inspectRepoCommitState(repoRoot, options.env);
+  if (fresh.aheadCount > 0 || fresh.needsInitialPush) {
+    options.onProgress?.(`Pushing ${path.basename(repoRoot)}...`);
+    await pushRepoAndSubmodules(repoRoot, fresh, options);
+    pushed = true;
+  }
+
+  return {
+    committed,
+    commitMessage,
+    integrated: integ.integrated,
+    pushed,
+  };
+}
+
 /**
  * Commits staged changes (or stages all changes with `git add -A` if nothing is staged)
  * and pushes submodules bottom-up plus `repoRoot`.

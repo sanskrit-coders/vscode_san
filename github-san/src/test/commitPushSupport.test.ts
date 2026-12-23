@@ -9,6 +9,7 @@ import {
   inspectRepoCommitState,
   parsePorcelainZPaths,
   parsePorcelainZStatus,
+  syncRepoWithAutoCommit,
 } from '../commitPushSupport';
 import { runGitWithOptions } from '../gitHubUrlResolver';
 
@@ -184,4 +185,38 @@ test('handleCommitAndPush uses auto-generated commit message without showInputBo
   const fnBody = extSrc.slice(start, end);
   assert.ok(!fnBody.includes('showInputBox'), 'handleCommitAndPush should autoset commit message instead of popping showInputBox');
   assert.ok(fnBody.includes('suggestedCommitMessage'));
+});
+
+test('syncRepoWithAutoCommit commits uncommitted local changes, rebases over new remote commits, and pushes', async () => {
+  const { root, bare, work, env } = await setupWorkAndBare();
+  try {
+    // Push a remote commit from a second clone so `work` is behind.
+    const other = path.join(root, 'other');
+    await gitSuccess(root, env, 'clone', bare, other);
+    await gitSuccess(other, env, 'checkout', 'main');
+    fs.writeFileSync(path.join(other, 'remote.md'), 'from remote\n', 'utf8');
+    await gitSuccess(other, env, 'add', 'remote.md');
+    await gitSuccess(other, env, 'commit', '-m', 'remote addition');
+    await gitSuccess(other, env, 'push', 'origin', 'main');
+
+    // Make both staged and unstaged uncommitted changes in `work`.
+    fs.writeFileSync(path.join(work, 'staged_local.md'), 'staged\n', 'utf8');
+    await gitSuccess(work, env, 'add', 'staged_local.md');
+    fs.writeFileSync(path.join(work, 'unstaged_local.md'), 'unstaged\n', 'utf8');
+
+    const syncRes = await syncRepoWithAutoCommit(work, { env });
+    assert.equal(syncRes.committed, true);
+    assert.equal(syncRes.integrated, true);
+    assert.equal(syncRes.pushed, true);
+
+    const localHead = await gitSuccess(work, env, 'rev-parse', 'HEAD');
+    const remoteHead = await gitSuccess(bare, env, 'rev-parse', 'refs/heads/main');
+    assert.equal(localHead, remoteHead);
+    assert.equal(fs.readFileSync(path.join(work, 'remote.md'), 'utf8'), 'from remote\n');
+    assert.equal(fs.readFileSync(path.join(work, 'staged_local.md'), 'utf8'), 'staged\n');
+    assert.equal(fs.readFileSync(path.join(work, 'unstaged_local.md'), 'utf8'), 'unstaged\n');
+    assert.equal(await gitSuccess(work, env, 'status', '--porcelain'), '');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
