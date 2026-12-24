@@ -377,10 +377,10 @@ function escapeHtml(text: string): string {
 }
 
 const LOCATOR_CSS = [
-  'html, body { height: 100%; margin: 0; padding: 0; overflow: hidden; }',
-  'body { display: flex; flex-direction: column; box-sizing: border-box; padding: 0; }',
-  '#bar { flex: 0 0 auto; display: flex; gap: 4px; padding: 8px 8px 4px 8px; align-items: center; }',
-  '#rows { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 8px 8px 8px; }',
+  'html, body { height: 100% !important; max-height: 100% !important; margin: 0; padding: 0; overflow: hidden !important; }',
+  'body { display: flex; flex-direction: column; box-sizing: border-box; padding: 0 !important; }',
+  '#bar { flex: 0 0 auto; position: sticky; top: 0; z-index: 10; background: var(--vscode-sideBar-background, var(--vscode-editor-background)); display: flex; gap: 4px; padding: 8px 8px 4px 8px; align-items: center; }',
+  '#rows { flex: 1 1 auto; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 8px 8px 8px; position: relative; }',
   '#q { flex: 1 1 auto; min-width: 0; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); border-radius: 2px; padding: 4px 6px; font-size: 13px; }',
   '#q:focus { outline: 1px solid var(--vscode-focusBorder); }',
   '#rx, #cs { flex: 0 0 auto; background: transparent; color: var(--vscode-descriptionForeground); border: 1px solid transparent; border-radius: 2px; padding: 3px 7px; font-size: 12px; cursor: pointer; }',
@@ -389,10 +389,13 @@ const LOCATOR_CSS = [
   '#hint { color: var(--vscode-descriptionForeground); font-size: 12px; padding: 8px 2px; }',
   '.row { display: flex; gap: 6px; align-items: baseline; padding: 2px 4px; border-radius: 3px; cursor: pointer; }',
   '.row:hover { background: var(--vscode-list-hoverBackground); }',
+  '.row.selected, .row.selected:hover { background: var(--vscode-list-activeSelectionBackground, var(--vscode-list-inactiveSelectionBackground)); color: var(--vscode-list-activeSelectionForeground, inherit); }',
+  '.row.selected .meta { color: var(--vscode-list-activeSelectionForeground, var(--vscode-descriptionForeground)); }',
   '.row .lbl { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
   '.row .meta { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--vscode-descriptionForeground); font-size: 12px; }',
   '.row.dir .lbl { font-weight: 600; }',
   '.file { font-family: var(--vscode-editor-font-family); }',
+  '#tip { display: none; position: fixed; left: 8px; right: 8px; z-index: 30; pointer-events: none; padding: 4px 8px; border-radius: 4px; font-size: 12px; font-family: var(--vscode-editor-font-family); word-break: break-all; background: var(--vscode-editorHoverWidget-background, var(--vscode-menu-background, #252526)); color: var(--vscode-editorHoverWidget-foreground, var(--vscode-menu-foreground, #cccccc)); border: 1px solid var(--vscode-editorHoverWidget-border, var(--vscode-widget-border, #454545)); box-shadow: 0 2px 8px rgba(0, 0, 0, .35); }',
 ].join('\n');
 
 const WHEEL_ZOOM_JS = '(function(){let Z=1;function apply(n){Z=Math.min(3,Math.max(0.5,Math.round(n*10)/10));if(document.documentElement&&document.documentElement.style){document.documentElement.style.zoom=String(Z);}}window.addEventListener("wheel",ev=>{if(!ev||!(ev.ctrlKey||ev.metaKey)||!ev.deltaY)return;if(typeof ev.preventDefault==="function")ev.preventDefault();apply(Z+(ev.deltaY<0?0.1:-0.1));},{passive:false,capture:true});window.addEventListener("keydown",ev=>{if(ev&&(ev.ctrlKey||ev.metaKey)&&!ev.altKey&&!ev.shiftKey&&ev.key==="0"){if(typeof ev.preventDefault==="function")ev.preventDefault();apply(1);}},{capture:true});})();';
@@ -413,34 +416,74 @@ export function locatorViewHtml(nonce: string, cspSource: string): string {
     '<div id="bar"><input id="q" type="text" placeholder="Type to locate — space-separated terms match in sequence, /re/flags for regex" autocomplete="off" spellcheck="false">' +
     '<button id="cs" title="Match case (Alt+C)">Aa</button>' +
     '<button id="rx" title="Use regular expression">.*</button></div>' +
-    '<div id="rows"></div>';
+    '<div id="rows"></div>' +
+    '<div id="tip" role="tooltip"></div>';
   const script =
     'const vscode=acquireVsCodeApi();' +
-    'let ROWS=[];' +
+    'let ROWS=[];let SEL=-1;' +
     'function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}' +
+    'function tipText(r){return (r.kind==="dir"?"Folder: ":"")+r.fsPath;}' +
+    'function positionTip(rowEl){' +
+    'const tip=document.getElementById("tip");const box=document.getElementById("rows");' +
+    'if(!tip||!tip.style||SEL<0||!ROWS[SEL])return;' +
+    'if(rowEl&&typeof rowEl.getBoundingClientRect==="function"&&box&&typeof box.getBoundingClientRect==="function"){' +
+    'const rr=rowEl.getBoundingClientRect();const br=box.getBoundingClientRect();' +
+    'if(rr.bottom<br.top||rr.top>br.bottom){tip.style.display="none";return;}' +
+    'tip.style.display="block";' +
+    'const th=tip.offsetHeight||26;const vh=window.innerHeight||400;' +
+    'const top=(rr.bottom+2+th<=vh)?(rr.bottom+2):Math.max(br.top,rr.top-th-2);' +
+    'tip.style.top=top+"px";' +
+    '}else{tip.style.display="block";}}' +
+    'function updateSelectionUi(){' +
+    'const box=document.getElementById("rows");const tip=document.getElementById("tip");' +
+    'if(box&&typeof box.querySelectorAll==="function"){' +
+    'for(const el of box.querySelectorAll(".row[data-idx]")){' +
+    'if(el.classList&&typeof el.classList.toggle==="function"){' +
+    'el.classList.toggle("selected",Number(el.getAttribute("data-idx"))===SEL);}}}' +
+    'if(q&&typeof q.setAttribute==="function"){q.setAttribute("aria-activedescendant",SEL>=0?("row_"+SEL):"");}' +
+    'if(!tip||!tip.style)return;' +
+    'if(SEL<0||!ROWS[SEL]){tip.style.display="none";tip.textContent="";return;}' +
+    'tip.textContent=tipText(ROWS[SEL]);' +
+    'const rowEl=document.getElementById("row_"+SEL);' +
+    'if(rowEl&&typeof rowEl.scrollIntoView==="function"){rowEl.scrollIntoView({block:"nearest"});}' +
+    'positionTip(rowEl);}' +
+    'function setSelected(idx){' +
+    'if(!ROWS.length){SEL=-1;}' +
+    'else if(idx<0){SEL=-1;}' +
+    'else if(idx>=ROWS.length){SEL=ROWS.length-1;}' +
+    'else{SEL=idx;}' +
+    'updateSelectionUi();}' +
+    'function moveSelection(delta){' +
+    'if(!ROWS.length)return;' +
+    'if(SEL<0){setSelected(delta>0?0:ROWS.length-1);return;}' +
+    'setSelected(SEL+delta);}' +
     'function render(hint){' +
     'const box=document.getElementById("rows");' +
     'box.scrollTop=0;' +
-    'if(!ROWS.length){box.innerHTML="<div id=\\"hint\\">"+esc(hint||"Type to locate a file or folder — space-separated terms match in sequence (e.g. notes Atreya), Enter jumps to the first match, clicking opens a preview. Use /pattern/ or /pattern/flags for regex.")+"</div>";return;}' +
+    'SEL=-1;' +
+    'if(!ROWS.length){box.innerHTML="<div id=\\"hint\\">"+esc(hint||"Type to locate a file or folder — space-separated terms match in sequence (e.g. notes Atreya), Enter jumps to the first match, clicking opens a preview. Use /pattern/ or /pattern/flags for regex.")+"</div>";updateSelectionUi();return;}' +
     'let h="";' +
-    'for(const r of ROWS){const dir=r.kind==="dir";h+="<div class=\\"row file"+(dir?" dir":"")+"\\" data-fs=\\""+esc(r.fsPath)+"\\" data-kind=\\""+esc(r.kind||"file")+"\\" title=\\""+esc((dir?"Folder ":"")+r.fsPath)+"\\"><span class=\\"lbl\\">"+esc(r.label)+"</span><span class=\\"meta\\">"+esc(r.detail)+"</span></div>";}' +
-    'box.innerHTML=h;}' +
-    'render();' +
+    'for(let i=0;i<ROWS.length;i++){const r=ROWS[i];const dir=r.kind==="dir";h+="<div id=\\"row_"+i+"\\" class=\\"row file"+(dir?" dir":"")+"\\" data-idx=\\""+i+"\\" data-fs=\\""+esc(r.fsPath)+"\\" data-kind=\\""+esc(r.kind||"file")+"\\" title=\\""+esc((dir?"Folder ":"")+r.fsPath)+"\\"><span class=\\"lbl\\">"+esc(r.label)+"</span><span class=\\"meta\\">"+esc(r.detail)+"</span></div>";}' +
+    'box.innerHTML=h;updateSelectionUi();}' +
     'const q=document.getElementById("q");' +
     'const rx=document.getElementById("rx");' +
     'const cs=document.getElementById("cs");' +
     'let ISRE=false;' +
     'let CS=false;' +
+    'render();' +
     'function sendSearch(){vscode.postMessage({cmd:"search",value:q.value,regex:ISRE,caseSensitive:CS});}' +
     'q.addEventListener("input",sendSearch);' +
     'rx.addEventListener("click",()=>{ISRE=!ISRE;rx.classList.toggle("on",ISRE);sendSearch();q.focus();});' +
     'cs.addEventListener("click",()=>{CS=!CS;cs.classList.toggle("on",CS);sendSearch();q.focus();});' +
     'q.addEventListener("keydown",ev=>' +
-    '{if(ev.key==="Enter"){const first=ROWS[0];if(first){vscode.postMessage({cmd:"open",fsPath:first.fsPath,kind:first.kind||"file",first:true});}}' +
-    'else if(ev.altKey&&(ev.key==="c"||ev.key==="C")){ev.preventDefault();CS=!CS;cs.classList.toggle("on",CS);sendSearch();}' +
-    'else if(ev.key==="Escape"){q.value="";sendSearch();}});' +
+    '{if(ev.key==="ArrowDown"){if(typeof ev.preventDefault==="function")ev.preventDefault();moveSelection(1);}' +
+    'else if(ev.key==="ArrowUp"){if(typeof ev.preventDefault==="function")ev.preventDefault();moveSelection(-1);}' +
+    'else if(ev.key==="Enter"){const target=(SEL>=0&&ROWS[SEL])?ROWS[SEL]:ROWS[0];if(target){vscode.postMessage({cmd:"open",fsPath:target.fsPath,kind:target.kind||"file",first:SEL<=0});}}' +
+    'else if(ev.altKey&&(ev.key==="c"||ev.key==="C")){if(typeof ev.preventDefault==="function")ev.preventDefault();CS=!CS;cs.classList.toggle("on",CS);sendSearch();}' +
+    'else if(ev.key==="Escape"){q.value="";setSelected(-1);sendSearch();}});' +
     'document.getElementById("rows").addEventListener("click",ev=>' +
-    '{const row=ev.target.closest("[data-fs]");if(!row)return;vscode.postMessage({cmd:"open",fsPath:row.getAttribute("data-fs"),kind:row.getAttribute("data-kind")||"file"});});' +
+    '{const row=ev.target.closest("[data-fs]");if(!row)return;const idx=Number(row.getAttribute("data-idx"));if(!Number.isNaN(idx))setSelected(idx);vscode.postMessage({cmd:"open",fsPath:row.getAttribute("data-fs"),kind:row.getAttribute("data-kind")||"file"});});' +
+    'document.getElementById("rows").addEventListener("scroll",()=>{if(SEL>=0)positionTip(document.getElementById("row_"+SEL));});' +
     'window.addEventListener("message",ev=>{const m=ev.data||{};' +
     'if(m.cmd==="data"){ROWS=m.rows||[];render(m.hint);}' +
     'else if(m.cmd==="focusFilter"){q.focus();q.select();}});' +

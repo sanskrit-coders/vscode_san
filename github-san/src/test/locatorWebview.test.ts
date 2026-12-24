@@ -226,7 +226,7 @@ test('locatorViewHtml renders an inline filter box with regex and match-case tog
 
 test('locatorViewHtml pins the locate bar while scrolling matches and resets scroll on new results', () => {
   const html = locatorViewHtml('nonce123', 'csp-src');
-  assert.match(html, /html, body \{ height: 100%; margin: 0; padding: 0; overflow: hidden; \}/);
+  assert.match(html, /html, body \{ height: 100% !important; max-height: 100% !important; margin: 0; padding: 0; overflow: hidden !important; \}/);
   assert.match(html, /body \{ display: flex; flex-direction: column;/);
   assert.match(html, /#bar \{ flex: 0 0 auto;/);
   assert.match(html, /#rows \{ flex: 1 1 auto; min-height: 0; overflow-y: auto;/);
@@ -265,6 +265,141 @@ test('locatorViewHtml pins the locate bar while scrolling matches and resets scr
   }
   assert.equal(els.rows.scrollTop, 0);
   assert.match(els.rows.innerHTML, /a\.md/);
+});
+
+test('locatorViewHtml sticky bar and arrow-key navigation with full-path tooltip', () => {
+  const html = locatorViewHtml('nonce123', 'csp-src');
+  assert.match(html, /#bar \{ flex: 0 0 auto; position: sticky; top: 0;/);
+  assert.match(html, /overflow: hidden !important;/);
+
+  const start = html.indexOf('<script nonce="nonce123">') + '<script nonce="nonce123">'.length;
+  const end = html.lastIndexOf('</script>');
+  const script = html.slice(start, end);
+
+  const posted: unknown[] = [];
+  const winListeners: Record<string, Array<(ev?: unknown) => void>> = {};
+  const rowEls: any[] = [];
+  const makeRowEl = (idx: number): any => {
+    const classes = new Set<string>(['row']);
+    return {
+      idx,
+      scrolled: false,
+      classList: {
+        toggle: (cls: string, force?: boolean) => {
+          if (force === undefined) {
+            if (classes.has(cls)) classes.delete(cls);
+            else classes.add(cls);
+          } else if (force) {
+            classes.add(cls);
+          } else {
+            classes.delete(cls);
+          }
+        },
+        contains: (cls: string) => classes.has(cls),
+      },
+      getAttribute: (n: string) => (n === 'data-idx' ? String(idx) : null),
+      scrollIntoView: function () {
+        this.scrolled = true;
+      },
+    };
+  };
+  const makeEl = (id?: string): any => ({
+    id,
+    innerHTML: '',
+    textContent: '',
+    value: '',
+    scrollTop: 0,
+    style: {} as Record<string, string>,
+    attrs: {} as Record<string, string>,
+    listeners: {} as Record<string, Array<(ev?: unknown) => void>>,
+    classList: { toggle: () => undefined },
+    setAttribute(k: string, v: string) {
+      this.attrs[k] = v;
+    },
+    querySelectorAll(sel: string) {
+      return sel === '.row[data-idx]' ? rowEls : [];
+    },
+    addEventListener(event: string, fn: (ev?: unknown) => void) {
+      (this.listeners[event] = this.listeners[event] || []).push(fn);
+    },
+    focus: () => undefined,
+    select: () => undefined,
+  });
+  const els: Record<string, any> = {
+    q: makeEl('q'),
+    rx: makeEl('rx'),
+    cs: makeEl('cs'),
+    rows: makeEl('rows'),
+    tip: makeEl('tip'),
+  };
+
+  const runner = new Function('document', 'window', 'acquireVsCodeApi', script);
+  runner(
+    {
+      getElementById: (id: string) => {
+        if (id.startsWith('row_')) {
+          const i = Number(id.slice(4));
+          return rowEls[i] ?? null;
+        }
+        return (els[id] = els[id] || makeEl(id));
+      },
+    },
+    {
+      addEventListener: (event: string, fn: (ev?: unknown) => void) =>
+        (winListeners[event] = winListeners[event] || []).push(fn),
+    },
+    () => ({ postMessage: (msg: unknown) => posted.push(msg) }),
+  );
+
+  const sampleRows = [
+    { fsPath: '/ws/vishvAsa/rAmAnujIyam/content/a.md', label: 'a.md', detail: 'rAmAnujIyam/content', kind: 'file' },
+    { fsPath: '/ws/vishvAsa/rAmAnujIyam/content/sub', label: 'sub/', detail: 'rAmAnujIyam/content', kind: 'dir' },
+  ];
+  rowEls.push(makeRowEl(0), makeRowEl(1));
+  for (const fn of winListeners.message ?? []) {
+    fn({ data: { cmd: 'data', rows: sampleRows } });
+  }
+  assert.equal(els.tip.style.display, 'none');
+
+  // Down arrow selects first item and shows full path in #tip.
+  for (const fn of els.q.listeners.keydown ?? []) {
+    fn({ key: 'ArrowDown', preventDefault: () => undefined });
+  }
+  assert.equal(rowEls[0].classList.contains('selected'), true);
+  assert.equal(rowEls[1].classList.contains('selected'), false);
+  assert.equal(rowEls[0].scrolled, true);
+  assert.equal(els.tip.style.display, 'block');
+  assert.equal(els.tip.textContent, '/ws/vishvAsa/rAmAnujIyam/content/a.md');
+
+  // Second Down arrow moves to second item (dir) and updates tooltip.
+  for (const fn of els.q.listeners.keydown ?? []) {
+    fn({ key: 'ArrowDown', preventDefault: () => undefined });
+  }
+  assert.equal(rowEls[0].classList.contains('selected'), false);
+  assert.equal(rowEls[1].classList.contains('selected'), true);
+  assert.equal(els.tip.textContent, 'Folder: /ws/vishvAsa/rAmAnujIyam/content/sub');
+
+  // Enter opens the selected second item (not the first).
+  for (const fn of els.q.listeners.keydown ?? []) {
+    fn({ key: 'Enter', preventDefault: () => undefined });
+  }
+  assert.deepEqual(posted[posted.length - 1], {
+    cmd: 'open',
+    fsPath: '/ws/vishvAsa/rAmAnujIyam/content/sub',
+    kind: 'dir',
+    first: false,
+  });
+
+  // Up arrow twice returns to 0, then clears selection and hides tooltip.
+  for (const fn of els.q.listeners.keydown ?? []) {
+    fn({ key: 'ArrowUp', preventDefault: () => undefined });
+  }
+  assert.equal(rowEls[0].classList.contains('selected'), true);
+  for (const fn of els.q.listeners.keydown ?? []) {
+    fn({ key: 'ArrowUp', preventDefault: () => undefined });
+  }
+  assert.equal(rowEls[0].classList.contains('selected'), false);
+  assert.equal(els.tip.style.display, 'none');
 });
 
 function loadPackageJson(): any {
