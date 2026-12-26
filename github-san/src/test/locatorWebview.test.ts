@@ -267,10 +267,12 @@ test('locatorViewHtml pins the locate bar while scrolling matches and resets scr
   assert.match(els.rows.innerHTML, /a\.md/);
 });
 
-test('locatorViewHtml sticky bar and arrow-key navigation with full-path tooltip', () => {
+test('locatorViewHtml sticky bar and arrow-key navigation with non-overlapping full-path footer', () => {
   const html = locatorViewHtml('nonce123', 'csp-src');
   assert.match(html, /#bar \{ flex: 0 0 auto; position: sticky; top: 0;/);
   assert.match(html, /overflow: hidden !important;/);
+  assert.match(html, /#tip \{ display: none; flex: 0 0 auto;/);
+  assert.doesNotMatch(html, /#tip \{[^}]*position:\s*fixed/);
 
   const start = html.indexOf('<script nonce="nonce123">') + '<script nonce="nonce123">'.length;
   const end = html.lastIndexOf('</script>');

@@ -395,7 +395,7 @@ const LOCATOR_CSS = [
   '.row .meta { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--vscode-descriptionForeground); font-size: 12px; }',
   '.row.dir .lbl { font-weight: 600; }',
   '.file { font-family: var(--vscode-editor-font-family); }',
-  '#tip { display: none; position: fixed; left: 8px; right: 8px; z-index: 30; pointer-events: none; padding: 4px 8px; border-radius: 4px; font-size: 12px; font-family: var(--vscode-editor-font-family); word-break: break-all; background: var(--vscode-editorHoverWidget-background, var(--vscode-menu-background, #252526)); color: var(--vscode-editorHoverWidget-foreground, var(--vscode-menu-foreground, #cccccc)); border: 1px solid var(--vscode-editorHoverWidget-border, var(--vscode-widget-border, #454545)); box-shadow: 0 2px 8px rgba(0, 0, 0, .35); }',
+  '#tip { display: none; flex: 0 0 auto; padding: 5px 8px; border-top: 1px solid var(--vscode-sideBarSectionHeader-border, var(--vscode-widget-border, #454545)); font-size: 12px; font-family: var(--vscode-editor-font-family); word-break: break-all; background: var(--vscode-editorHoverWidget-background, var(--vscode-sideBar-background, var(--vscode-editor-background))); color: var(--vscode-editorHoverWidget-foreground, var(--vscode-foreground)); }',
 ].join('\n');
 
 const WHEEL_ZOOM_JS = '(function(){let Z=1;function apply(n){Z=Math.min(3,Math.max(0.5,Math.round(n*10)/10));if(document.documentElement&&document.documentElement.style){document.documentElement.style.zoom=String(Z);}}window.addEventListener("wheel",ev=>{if(!ev||!(ev.ctrlKey||ev.metaKey)||!ev.deltaY)return;if(typeof ev.preventDefault==="function")ev.preventDefault();apply(Z+(ev.deltaY<0?0.1:-0.1));},{passive:false,capture:true});window.addEventListener("keydown",ev=>{if(ev&&(ev.ctrlKey||ev.metaKey)&&!ev.altKey&&!ev.shiftKey&&ev.key==="0"){if(typeof ev.preventDefault==="function")ev.preventDefault();apply(1);}},{capture:true});})();';
@@ -423,17 +423,6 @@ export function locatorViewHtml(nonce: string, cspSource: string): string {
     'let ROWS=[];let SEL=-1;' +
     'function esc(s){return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}' +
     'function tipText(r){return (r.kind==="dir"?"Folder: ":"")+r.fsPath;}' +
-    'function positionTip(rowEl){' +
-    'const tip=document.getElementById("tip");const box=document.getElementById("rows");' +
-    'if(!tip||!tip.style||SEL<0||!ROWS[SEL])return;' +
-    'if(rowEl&&typeof rowEl.getBoundingClientRect==="function"&&box&&typeof box.getBoundingClientRect==="function"){' +
-    'const rr=rowEl.getBoundingClientRect();const br=box.getBoundingClientRect();' +
-    'if(rr.bottom<br.top||rr.top>br.bottom){tip.style.display="none";return;}' +
-    'tip.style.display="block";' +
-    'const th=tip.offsetHeight||26;const vh=window.innerHeight||400;' +
-    'const top=(rr.bottom+2+th<=vh)?(rr.bottom+2):Math.max(br.top,rr.top-th-2);' +
-    'tip.style.top=top+"px";' +
-    '}else{tip.style.display="block";}}' +
     'function updateSelectionUi(){' +
     'const box=document.getElementById("rows");const tip=document.getElementById("tip");' +
     'if(box&&typeof box.querySelectorAll==="function"){' +
@@ -443,10 +432,9 @@ export function locatorViewHtml(nonce: string, cspSource: string): string {
     'if(q&&typeof q.setAttribute==="function"){q.setAttribute("aria-activedescendant",SEL>=0?("row_"+SEL):"");}' +
     'if(!tip||!tip.style)return;' +
     'if(SEL<0||!ROWS[SEL]){tip.style.display="none";tip.textContent="";return;}' +
-    'tip.textContent=tipText(ROWS[SEL]);' +
+    'tip.textContent=tipText(ROWS[SEL]);tip.style.display="block";' +
     'const rowEl=document.getElementById("row_"+SEL);' +
-    'if(rowEl&&typeof rowEl.scrollIntoView==="function"){rowEl.scrollIntoView({block:"nearest"});}' +
-    'positionTip(rowEl);}' +
+    'if(rowEl&&typeof rowEl.scrollIntoView==="function"){rowEl.scrollIntoView({block:"nearest"});}}' +
     'function setSelected(idx){' +
     'if(!ROWS.length){SEL=-1;}' +
     'else if(idx<0){SEL=-1;}' +
@@ -483,7 +471,6 @@ export function locatorViewHtml(nonce: string, cspSource: string): string {
     'else if(ev.key==="Escape"){q.value="";setSelected(-1);sendSearch();}});' +
     'document.getElementById("rows").addEventListener("click",ev=>' +
     '{const row=ev.target.closest("[data-fs]");if(!row)return;const idx=Number(row.getAttribute("data-idx"));if(!Number.isNaN(idx))setSelected(idx);vscode.postMessage({cmd:"open",fsPath:row.getAttribute("data-fs"),kind:row.getAttribute("data-kind")||"file"});});' +
-    'document.getElementById("rows").addEventListener("scroll",()=>{if(SEL>=0)positionTip(document.getElementById("row_"+SEL));});' +
     'window.addEventListener("message",ev=>{const m=ev.data||{};' +
     'if(m.cmd==="data"){ROWS=m.rows||[];render(m.hint);}' +
     'else if(m.cmd==="focusFilter"){q.focus();q.select();}});' +
