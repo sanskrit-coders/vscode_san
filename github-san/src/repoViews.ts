@@ -719,11 +719,7 @@ export class RepoScopeController implements vscode.Disposable {
           if (isCancelled()) {
             throw new Error('Commit cancelled.');
           }
-          const state = this.statuses.get(repoRoot);
-          if (!state || state.files.length === 0) {
-            continue;
-          }
-          progress.report({ message: `Committing ${path.basename(repoRoot)}...` });
+          progress.report({ message: `Checking ${path.basename(repoRoot)}...` });
           try {
             const result = await stageAndCommit(repoRoot, message, {
               isCancelled,
