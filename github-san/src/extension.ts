@@ -16,6 +16,7 @@ import {
   isFirstLineChanged,
 } from './diffNavSupport';
 import { parseGitRevQuery, resolveDiffSourcePath } from './diffPathSupport';
+import { extendMarkdownItForHugo, MarkdownItLike } from './hugoPreviewSupport';
 import {
   DiffPlan,
   launchOrReuseDiffSan,
@@ -117,7 +118,7 @@ const MAX_LANDING_STEPS = 100;
  * Registers Github-san commands for opening/copying submodule GitHub URLs,
  * launching `diff_san`, and pushing/configuring Git submodules cleanly.
  */
-export function activate(context: vscode.ExtensionContext): void {
+export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: (md: MarkdownItLike) => MarkdownItLike } {
   const activeExtensionPushes = new Set<string>();
 
   context.subscriptions.push(
@@ -521,6 +522,16 @@ export function activate(context: vscode.ExtensionContext): void {
       }
     }),
   );
+
+  return {
+    extendMarkdownIt(md: MarkdownItLike): MarkdownItLike {
+      return extendMarkdownItForHugo(md, (fsPath, resourceProvider) => {
+        const uri = vscode.Uri.file(fsPath);
+        const rp = resourceProvider as { asWebviewUri?: (u: vscode.Uri) => vscode.Uri } | undefined;
+        return rp?.asWebviewUri ? rp.asWebviewUri(uri).toString(true) : uri.toString(true);
+      });
+    },
+  };
 }
 
 async function syncMarkdownPreviewFontSize(): Promise<void> {

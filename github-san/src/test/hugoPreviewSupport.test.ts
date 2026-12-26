@@ -1,0 +1,190 @@
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import test from 'node:test';
+import {
+  extendMarkdownItForHugo,
+  listGalleryImages,
+  MarkdownItLike,
+  MarkdownItTokenLike,
+  resolveHugoMarkdownRef,
+  rewriteHtmlHugoRefs,
+  toPreviewRelativeHref,
+} from '../hugoPreviewSupport';
+
+function makeToken(type: string, attrs: Record<string, string> = {}, content = ''): MarkdownItTokenLike {
+  const map = new Map<string, string>(Object.entries(attrs));
+  return {
+    type,
+    content,
+    attrGet: (k: string) => map.get(k) ?? null,
+    attrSet: (k: string, v: string) => {
+      map.set(k, v);
+    },
+  };
+}
+
+test('resolveHugoMarkdownRef resolves Hugo root-relative, relative, section, and cross-site refs', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-hugo-preview-'));
+  try {
+    const org = path.join(root, 'vishvAsa');
+    const siteA = path.join(org, 'purANam_vaiShNavam');
+    const curDir = path.join(siteA, 'content', 'history', 'mahiSha-pura-maNDalam', 'champakA_sampige', 'tenkalaification');
+    const curDoc = path.join(curDir, '_index.md');
+    const curImg = path.join(curDir, 'images', '2024-06_tenkalai.jpg');
+    const curImgIndex = path.join(curDir, 'images', '_index.md');
+    const parentImg = path.join(siteA, 'content', 'history', 'mahiSha-pura-maNDalam', 'champakA_sampige', 'images', '2008-05.jpg');
+    const articleMd = path.join(siteA, 'content', 'history', 'mahiSha-pura-maNDalam', 'champakA_sampige', 'articles', '2021-11_kshethradanam.md');
+    const siblingPage = path.join(siteA, 'content', 'history', 'mahiSha-pura-maNDalam', 'champakA_sampige', 'intros.md');
+    const staticAsset = path.join(siteA, 'static', 'css', 'custom.css');
+
+    const siteB = path.join(org, 'rAmAnujIyam');
+    const siteBPage = path.join(siteB, 'content', 'tattvam', 'foo.md');
+    const siteBStatic = path.join(siteB, 'static', 'tattvam', 'bar.md');
+
+    const rootSite = path.join(org, 'vishvAsa.github.io');
+    const rootSitePage = path.join(rootSite, 'content', 'conversations', 'YT', 'video.md');
+    const rootSiteImg = path.join(rootSite, 'content', 'conversations', 'YT', 'shot.png');
+
+    for (const f of [curDoc, curImg, curImgIndex, parentImg, articleMd, siblingPage, staticAsset, siteBPage, siteBStatic, rootSitePage, rootSiteImg]) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, '', 'utf8');
+    }
+    fs.writeFileSync(path.join(siteA, 'config.toml'), 'baseURL = "https://vishvAsa.github.io/purANam_vaiShNavam/"\n', 'utf8');
+    fs.writeFileSync(path.join(siteB, 'config.toml'), 'baseURL = "https://vishvAsa.github.io/rAmAnujIyam/"\n', 'utf8');
+    fs.writeFileSync(path.join(rootSite, 'config.toml'), 'baseURL = "https://vishvAsa.github.io/"\n', 'utf8');
+
+    // 1. Root-relative image under content/
+    const imgRef = resolveHugoMarkdownRef('/purANam_vaiShNavam/history/mahiSha-pura-maNDalam/champakA_sampige/tenkalaification/images/2024-06_tenkalai.jpg', curDoc);
+    assert.equal(imgRef?.fsPath, curImg);
+
+    // 2. Root-relative link to parent images/ file
+    const pImgRef = resolveHugoMarkdownRef('/purANam_vaiShNavam/history/mahiSha-pura-maNDalam/champakA_sampige/images/2008-05.jpg', curDoc);
+    assert.equal(pImgRef?.fsPath, parentImg);
+
+    // 3. Relative folder link (`images`) -> `images/_index.md`
+    const relFolderRef = resolveHugoMarkdownRef('images', curDoc);
+    assert.equal(relFolderRef?.fsPath, curImgIndex);
+    assert.equal(toPreviewRelativeHref(curDoc, relFolderRef!), 'images/_index.md');
+
+    // 4. Relative Hugo page link with trailing slash (`../articles/2021-11_kshethradanam/`)
+    const relArticleRef = resolveHugoMarkdownRef('../articles/2021-11_kshethradanam/#sec1', curDoc);
+    assert.equal(relArticleRef?.fsPath, articleMd);
+    assert.equal(toPreviewRelativeHref(curDoc, relArticleRef!), '../articles/2021-11_kshethradanam.md#sec1');
+
+    // 5. Pretty-URL relative link from regular page (`intros.md` -> `../articles/2021-11_kshethradanam/`)
+    const prettyRef = resolveHugoMarkdownRef('../articles/2021-11_kshethradanam/', siblingPage);
+    assert.equal(prettyRef?.fsPath, articleMd);
+
+    // 6. Cross-repo Hugo links (content page and static .md)
+    assert.equal(resolveHugoMarkdownRef('/rAmAnujIyam/tattvam/foo', curDoc)?.fsPath, siteBPage);
+    assert.equal(resolveHugoMarkdownRef('/rAmAnujIyam/tattvam/bar.md', curDoc)?.fsPath, siteBStatic);
+
+    // 7. Root-hosted site (`vishvAsa.github.io`) without repo prefix
+    assert.equal(resolveHugoMarkdownRef('/conversations/YT/video', rootSitePage)?.fsPath, rootSitePage);
+    assert.equal(resolveHugoMarkdownRef('/conversations/YT/shot.png', rootSitePage)?.fsPath, rootSiteImg);
+
+    // 8. Static asset under siteA
+    assert.equal(resolveHugoMarkdownRef('/purANam_vaiShNavam/css/custom.css', curDoc)?.fsPath, staticAsset);
+
+    // 9. External URLs and anchors are left untouched (null)
+    assert.equal(resolveHugoMarkdownRef('https://example.com/a.jpg', curDoc), null);
+    assert.equal(resolveHugoMarkdownRef('#heading', curDoc), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('extendMarkdownItForHugo rewrites images, links, raw HTML refs, and gallery shortcodes', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-hugo-mdit-'));
+  try {
+    const site = path.join(root, 'vishvAsa', 'purANam_vaiShNavam');
+    const secDir = path.join(site, 'content', 'history', 'sample');
+    const docPath = path.join(secDir, '_index.md');
+    const imgPath = path.join(secDir, 'images', 'photo.jpg');
+    const imgIndex = path.join(secDir, 'images', '_index.md');
+    fs.mkdirSync(path.dirname(imgPath), { recursive: true });
+    fs.writeFileSync(docPath, '', 'utf8');
+    fs.writeFileSync(imgPath, '', 'utf8');
+    fs.writeFileSync(imgIndex, '', 'utf8');
+    fs.writeFileSync(path.join(site, 'config.toml'), 'baseURL = "https://vishvAsa.github.io/purANam_vaiShNavam/"\n', 'utf8');
+
+    const md: MarkdownItLike = {
+      utils: {
+        escapeHtml: (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+      },
+      renderer: {
+        rules: {
+          image: (tokens, idx) => `<img src="${tokens[idx].attrGet('src')}" data-src="${tokens[idx].attrGet('data-src') ?? ''}">`,
+          link_open: (tokens, idx) => `<a href="${tokens[idx].attrGet('href')}" data-href="${tokens[idx].attrGet('data-href') ?? ''}">`,
+          html_block: (tokens, idx) => tokens[idx].content,
+          html_inline: (tokens, idx) => tokens[idx].content,
+          text: (tokens, idx) => tokens[idx].content,
+        },
+      },
+    };
+
+    extendMarkdownItForHugo(md, (fsPath) => `vscode-webview://host${fsPath}`);
+    const env = { currentDocument: { fsPath: docPath }, resourceProvider: {} };
+    const self = { renderToken: () => '' };
+
+    // Simulate VS Code's outer wrapper setting data-src before calling plugin image rule.
+    const imgTok = makeToken('image', {
+      src: 'vscode-webview://host/purANam_vaiShNavam/history/sample/images/photo.jpg',
+      'data-src': '/purANam_vaiShNavam/history/sample/images/photo.jpg',
+    });
+    const renderedImg = md.renderer.rules.image!([imgTok], 0, {}, env, self);
+    assert.equal(renderedImg, `<img src="vscode-webview://host${imgPath}" data-src="/purANam_vaiShNavam/history/sample/images/photo.jpg">`);
+
+    // Simulate link_open rule rewriting `images` -> `images/_index.md`.
+    const linkTok = makeToken('link_open', { href: 'images', 'data-href': 'images' });
+    const renderedLink = md.renderer.rules.link_open!([linkTok], 0, {}, env, self);
+    assert.equal(renderedLink, '<a href="images/_index.md" data-href="images/_index.md">');
+
+    // Simulate raw HTML <img> and <a> rewriting.
+    const htmlTok = makeToken('html_block', {}, '<p><a href="/purANam_vaiShNavam/history/sample/images/photo.jpg"><img src="/purANam_vaiShNavam/history/sample/images/photo.jpg"></a></p>');
+    const renderedHtml = md.renderer.rules.html_block!([htmlTok], 0, {}, env, self);
+    assert.match(renderedHtml, new RegExp(`src="vscode-webview://host${imgPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`));
+    assert.match(renderedHtml, /href="images\/photo\.jpg"/);
+    assert.match(renderedHtml, /data-href="images\/photo\.jpg"/);
+
+    // Simulate {{< gallery dir="." >}} inside images/_index.md.
+    assert.deepEqual(listGalleryImages(path.dirname(imgPath)), [imgPath]);
+    const galTok = makeToken('text', {}, '{{< gallery dir="." figureClass="thumbnail">}}');
+    const galHtml = md.renderer.rules.text!([galTok], 0, {}, { currentDocument: { fsPath: imgIndex }, resourceProvider: {} }, self);
+    assert.match(galHtml, /class="hugo-gallery"/);
+    assert.match(galHtml, /href="photo\.jpg"/);
+    assert.match(galHtml, new RegExp(`src="vscode-webview://host${imgPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"`));
+
+    // Verify rewriteHtmlHugoRefs keeps external links untouched.
+    const ext = rewriteHtmlHugoRefs('<a href="https://instagram.com/p/1">x</a>', docPath, {}, (p) => p);
+    assert.equal(ext, '<a href="https://instagram.com/p/1">x</a>');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('package.json contributes markdown.markdownItPlugins for Hugo preview resolution', () => {
+  const pkgPath = path.resolve(__dirname, '..', '..', 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  assert.equal(pkg.contributes?.['markdown.markdownItPlugins'], true);
+});
+
+const SAMPLE_LOCAL_HUGO_PAGE =
+  '/home/vvasuki/gitland/vishvAsa/purANam_vaiShNavam/content/history/mahiSha-pura-maNDalam/champakA_sampige/tenkalaification/_index.md';
+
+test(
+  'real tenkalaification/_index.md links and images all resolve locally',
+  { skip: !fs.existsSync(SAMPLE_LOCAL_HUGO_PAGE) },
+  () => {
+    const mdText = fs.readFileSync(SAMPLE_LOCAL_HUGO_PAGE, 'utf8');
+    const refs = [...mdText.matchAll(/!?\[[^\]]*\]\(([^)]+)\)/g)].map((m) => m[1]);
+    for (const ref of refs) {
+      if (/^https?:\/\//.test(ref)) continue;
+      const resolved = resolveHugoMarkdownRef(ref, SAMPLE_LOCAL_HUGO_PAGE);
+      assert.ok(resolved, `expected Hugo ref to resolve: ${ref}`);
+      assert.ok(fs.existsSync(resolved.fsPath), `expected target file to exist: ${resolved.fsPath}`);
+    }
+  },
+);

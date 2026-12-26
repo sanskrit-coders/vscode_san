@@ -76,7 +76,7 @@ interface ResolvedHugoTarget {
   readonly isDirLike: boolean;
 }
 
-function extractBasePathname(baseUrl: string): string {
+export function extractBasePathname(baseUrl: string): string {
   try {
     return new URL(baseUrl).pathname || '/';
   } catch {
@@ -181,7 +181,7 @@ function readHugoBaseUrlFromConfig(configPath: string): string | null {
   return null;
 }
 
-function findHugoSiteRootAndBaseUrl(fsPath: string): { siteRoot: string; baseUrl: string } | null {
+export function findHugoSiteRootAndBaseUrl(fsPath: string): { siteRoot: string; baseUrl: string } | null {
   let cur = isDirectorySafe(fsPath) ? fsPath : path.dirname(fsPath);
   while (true) {
     for (const cfgName of ['config.toml', 'hugo.toml']) {
@@ -647,7 +647,7 @@ export function runGitWithOptions(
   });
 }
 
-function isDirectorySafe(p: string): boolean {
+export function isDirectorySafe(p: string): boolean {
   try {
     return fs.statSync(p).isDirectory();
   } catch {
@@ -655,7 +655,7 @@ function isDirectorySafe(p: string): boolean {
   }
 }
 
-function isFileSafe(p: string): boolean {
+export function isFileSafe(p: string): boolean {
   try {
     return fs.statSync(p).isFile();
   } catch {
