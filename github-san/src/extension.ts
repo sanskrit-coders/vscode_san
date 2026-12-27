@@ -16,7 +16,7 @@ import {
   isFirstLineChanged,
 } from './diffNavSupport';
 import { parseGitRevQuery, resolveDiffSourcePath } from './diffPathSupport';
-import { extendMarkdownItForHugo, MarkdownItLike } from './hugoPreviewSupport';
+import { extendMarkdownItForHugo, FrontMatterRenderMode, MarkdownItLike } from './hugoPreviewSupport';
 import {
   DiffPlan,
   launchOrReuseDiffSan,
@@ -525,11 +525,27 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
 
   return {
     extendMarkdownIt(md: MarkdownItLike): MarkdownItLike {
-      return extendMarkdownItForHugo(md, (fsPath, resourceProvider) => {
-        const uri = vscode.Uri.file(fsPath);
-        const rp = resourceProvider as { asWebviewUri?: (u: vscode.Uri) => vscode.Uri } | undefined;
-        return rp?.asWebviewUri ? rp.asWebviewUri(uri).toString(true) : uri.toString(true);
-      });
+      return extendMarkdownItForHugo(
+        md,
+        (fsPath, resourceProvider) => {
+          const uri = vscode.Uri.file(fsPath);
+          const rp = resourceProvider as { asWebviewUri?: (u: vscode.Uri) => vscode.Uri } | undefined;
+          return rp?.asWebviewUri ? rp.asWebviewUri(uri).toString(true) : uri.toString(true);
+        },
+        (currentDocument) => {
+          const docUri =
+            currentDocument?.fsPath
+              ? vscode.Uri.file(currentDocument.fsPath)
+              : null;
+          const mode = vscode.workspace
+            .getConfiguration('markdown', docUri)
+            .get<string>('preview.frontMatter', 'table');
+          if (mode === 'hide' || mode === 'codeBlock' || mode === 'table') {
+            return mode as FrontMatterRenderMode;
+          }
+          return 'table';
+        },
+      );
     },
   };
 }

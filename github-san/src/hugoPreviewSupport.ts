@@ -16,12 +16,35 @@ export interface ResolvedHugoRef {
 export interface MarkdownItTokenLike {
   readonly type: string;
   content: string;
+  block?: boolean;
+  hidden?: boolean;
+  markup?: string;
+  map?: [number, number] | null;
+  meta?: Record<string, unknown>;
   attrGet(name: string): string | null;
   attrSet(name: string, value: string): void;
 }
 
+export interface MarkdownItBlockStateLike {
+  readonly src: string;
+  readonly bMarks: number[];
+  readonly eMarks: number[];
+  readonly tShift: number[];
+  line: number;
+  push(type: string, tag: string, nesting: number): MarkdownItTokenLike;
+}
+
+export type MarkdownItBlockRule = (
+  state: MarkdownItBlockStateLike,
+  startLine: number,
+  endLine: number,
+  silent: boolean,
+) => boolean;
+
+export type FrontMatterRenderMode = 'table' | 'codeBlock' | 'hide';
+
 export interface MarkdownItEnvLike {
-  readonly currentDocument?: { readonly fsPath?: string };
+  readonly currentDocument?: { readonly fsPath?: string; toString?: () => string };
   readonly resourceProvider?: unknown;
 }
 
@@ -35,12 +58,23 @@ export type MarkdownItRenderRule = (
 
 export interface MarkdownItLike {
   readonly utils?: { escapeHtml?: (text: string) => string };
+  readonly block?: {
+    readonly ruler?: {
+      before(
+        beforeName: string,
+        ruleName: string,
+        fn: MarkdownItBlockRule,
+        options?: { alt?: string[] },
+      ): void;
+    };
+  };
   readonly renderer: {
     readonly rules: Record<string, MarkdownItRenderRule | undefined>;
   };
 }
 
 export type WebviewUriMapper = (fsPath: string, resourceProvider: unknown) => string;
+export type FrontMatterModeResolver = (currentDocument: MarkdownItEnvLike['currentDocument']) => FrontMatterRenderMode;
 
 const SCHEME_OR_ANCHOR_RE = /^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|#)/;
 const GALLERY_RE = /\{\{<\s*gallery\b([^>]*)>\}\}/g;
@@ -395,9 +429,327 @@ export function rewriteHtmlHugoRefs(
   return out;
 }
 
-export function extendMarkdownItForHugo(md: MarkdownItLike, toWebviewUri: WebviewUriMapper): MarkdownItLike {
+export type TomlEntryValue = string | number | boolean | TomlEntryValue[] | Record<string, unknown>;
+
+function stripTomlComment(line: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inDouble && ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble;
+    } else if (!inDouble && ch === "'") {
+      inSingle = !inSingle;
+    } else if (!inSingle && !inDouble && ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function splitTopLevelCommas(raw: string): string[] {
+  const parts: string[] = [];
+  let cur = '';
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (inDouble && ch === '\\') {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble;
+    } else if (!inDouble && ch === "'") {
+      inSingle = !inSingle;
+    } else if (!inSingle && !inDouble) {
+      if (ch === '[') bracketDepth += 1;
+      else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
+      else if (ch === '{') braceDepth += 1;
+      else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1);
+      else if (ch === ',' && bracketDepth === 0 && braceDepth === 0) {
+        if (cur.trim()) parts.push(cur.trim());
+        cur = '';
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+function unquoteTomlKey(rawKey: string): string {
+  const k = rawKey.trim();
+  if ((k.startsWith('"') && k.endsWith('"')) || (k.startsWith("'") && k.endsWith("'"))) {
+    return k.slice(1, -1);
+  }
+  return k;
+}
+
+function parseTomlValue(rawVal: string): TomlEntryValue {
+  const s = rawVal.trim();
+  if ((s.startsWith('"""') && s.endsWith('"""') && s.length >= 6) || (s.startsWith("'''") && s.endsWith("'''") && s.length >= 6)) {
+    return s.slice(3, -3).replace(/^\r?\n/, '');
+  }
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try {
+      return JSON.parse(s) as string;
+    } catch {
+      return s.slice(1, -1);
+    }
+  }
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return s.slice(1, -1);
+  }
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n)) return n;
+  }
+  if (s.startsWith('[') && s.endsWith(']')) {
+    const inner = s.slice(1, -1).trim();
+    if (!inner) return [];
+    return splitTopLevelCommas(inner).map((item) => parseTomlValue(item));
+  }
+  if (s.startsWith('{') && s.endsWith('}')) {
+    const inner = s.slice(1, -1).trim();
+    const obj: Record<string, unknown> = {};
+    if (!inner) return obj;
+    for (const part of splitTopLevelCommas(inner)) {
+      const eq = findTopLevelEquals(part);
+      if (eq > 0) {
+        const k = unquoteTomlKey(part.slice(0, eq));
+        obj[k] = parseTomlValue(part.slice(eq + 1));
+      }
+    }
+    return obj;
+  }
+  return s;
+}
+
+function findTopLevelEquals(text: string): number {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inDouble && ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (!inSingle && ch === '"') inDouble = !inDouble;
+    else if (!inDouble && ch === "'") inSingle = !inSingle;
+    else if (!inSingle && !inDouble && ch === '=') return i;
+  }
+  return -1;
+}
+
+function isBalancedTomlValue(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('"""') && !trimmed.slice(3).includes('"""')) return false;
+  if (trimmed.startsWith("'''") && !trimmed.slice(3).includes("'''")) return false;
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inDouble && ch === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (!inSingle && ch === '"') inDouble = !inDouble;
+    else if (!inDouble && ch === "'") inSingle = !inSingle;
+    else if (!inSingle && !inDouble) {
+      if (ch === '[') bracketDepth += 1;
+      else if (ch === ']') bracketDepth -= 1;
+      else if (ch === '{') braceDepth += 1;
+      else if (ch === '}') braceDepth -= 1;
+    }
+  }
+  return !inSingle && !inDouble && bracketDepth <= 0 && braceDepth <= 0;
+}
+
+/**
+ * Parses Hugo TOML frontmatter (`+++ ... +++` body) into ordered `[key, value]` entries.
+ */
+export function parseTomlFrontmatter(content: string): Array<[string, TomlEntryValue]> {
+  const lines = content.split(/\r?\n/);
+  const entries: Array<[string, TomlEntryValue]> = [];
+  let sectionPrefix = '';
+
+  for (let i = 0; i < lines.length; i++) {
+    const stripped = stripTomlComment(lines[i]).trim();
+    if (!stripped) {
+      continue;
+    }
+    if (stripped.startsWith('[[') && stripped.endsWith(']]')) {
+      sectionPrefix = stripped.slice(2, -2).trim();
+      continue;
+    }
+    if (stripped.startsWith('[') && stripped.endsWith(']')) {
+      sectionPrefix = stripped.slice(1, -1).trim();
+      continue;
+    }
+    const eq = findTopLevelEquals(stripped);
+    if (eq <= 0) {
+      continue;
+    }
+    const rawKey = unquoteTomlKey(stripped.slice(0, eq));
+    const key = sectionPrefix ? `${sectionPrefix}.${rawKey}` : rawKey;
+    let valBuf = stripped.slice(eq + 1).trim();
+    while (!isBalancedTomlValue(valBuf) && i + 1 < lines.length) {
+      i += 1;
+      const nextLine = stripTomlComment(lines[i]).trim();
+      if (nextLine) {
+        valBuf = `${valBuf}\n${nextLine}`;
+      }
+    }
+    entries.push([key, parseTomlValue(valBuf)]);
+  }
+  return entries;
+}
+
+function renderTomlValueHtml(value: TomlEntryValue, escapeHtml: (s: string) => string): string {
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      return '';
+    }
+    return `<ul>${value.map((v) => `<li>${renderTomlValueHtml(v, escapeHtml)}</li>`).join('')}</ul>`;
+  }
+  if (value && typeof value === 'object') {
+    return `<code>${escapeHtml(JSON.stringify(value))}</code>`;
+  }
+  return escapeHtml(String(value));
+}
+
+export function renderTomlFrontmatterHtml(
+  content: string,
+  mode: FrontMatterRenderMode,
+  escapeHtml: (s: string) => string,
+  highlight?: (code: string, lang: string, attrs: string) => string,
+  lineAttr = '',
+): string {
+  if (mode === 'hide') {
+    return '';
+  }
+  const attrSuffix = lineAttr ? ` ${lineAttr}` : '';
+  if (mode === 'codeBlock') {
+    let highlighted: string | undefined;
+    if (typeof highlight === 'function') {
+      try {
+        highlighted = highlight(content, 'toml', '') || undefined;
+      } catch {
+        highlighted = undefined;
+      }
+    }
+    if (highlighted && highlighted.startsWith('<pre')) {
+      return `${highlighted.replace(/^<pre\b/, `<pre title="Frontmatter"${attrSuffix}`)}\n`;
+    }
+    const codeHtml = highlighted ?? escapeHtml(content);
+    return `<pre class="frontmatter hljs" title="Frontmatter"${attrSuffix}><code class="language-toml">${codeHtml}</code></pre>\n`;
+  }
+  const entries = parseTomlFrontmatter(content);
+  if (entries.length === 0) {
+    return '';
+  }
+  const rowsHtml = entries
+    .map(([k, v]) => `<tr><th>${escapeHtml(k)}</th><td>${renderTomlValueHtml(v, escapeHtml)}</td></tr>`)
+    .join('');
+  return `<table class="frontmatter" title="Frontmatter"${attrSuffix}><tbody>${rowsHtml}</tbody></table>\n`;
+}
+
+export function extendMarkdownItForHugo(
+  md: MarkdownItLike,
+  toWebviewUri: WebviewUriMapper,
+  getFrontMatterMode?: FrontMatterModeResolver,
+): MarkdownItLike {
   const escapeHtml = md.utils?.escapeHtml ?? defaultEscapeHtml;
   const rules = md.renderer.rules;
+
+  if (md.block?.ruler?.before) {
+    md.block.ruler.before(
+      'fence',
+      'toml_frontmatter',
+      (state, startLine, endLine, silent) => {
+        if (startLine !== 0 || state.tShift[startLine] !== 0) {
+          return false;
+        }
+        const openLine = state.src.slice(state.bMarks[startLine], state.eMarks[startLine]).replace(/\s+$/, '');
+        if (openLine !== '+++') {
+          return false;
+        }
+        let closeLine = -1;
+        for (let line = startLine + 1; line < endLine; line++) {
+          if (state.tShift[line] !== 0) {
+            continue;
+          }
+          const lineText = state.src.slice(state.bMarks[line], state.eMarks[line]).replace(/\s+$/, '');
+          if (lineText === '+++') {
+            closeLine = line;
+            break;
+          }
+        }
+        if (closeLine < 0) {
+          return false;
+        }
+        if (silent) {
+          return true;
+        }
+        const contentStart = state.bMarks[startLine + 1];
+        const contentEnd = state.bMarks[closeLine];
+        const content = state.src.slice(contentStart, contentEnd).replace(/\r?\n$/, '');
+        const token = state.push('toml_frontmatter', '', 0);
+        token.block = true;
+        token.hidden = false;
+        token.markup = '+++';
+        token.map = [startLine, closeLine + 1];
+        token.meta = { content };
+        state.line = closeLine + 1;
+        return true;
+      },
+      { alt: ['paragraph', 'reference', 'blockquote', 'list'] },
+    );
+  }
+
+  rules.toml_frontmatter = (tokens, idx, options, env) => {
+    const token = tokens[idx];
+    const content = typeof token?.meta?.content === 'string' ? token.meta.content : '';
+    const mode = getFrontMatterMode ? getFrontMatterMode(env?.currentDocument) : 'table';
+    const hl = (options as { highlight?: (code: string, lang: string, attrs: string) => string } | undefined)?.highlight;
+    const lineAttr = token?.map ? `data-line="${token.map[0]}"` : '';
+    return renderTomlFrontmatterHtml(content, mode, escapeHtml, hl, lineAttr);
+  };
 
   const origImage = rules.image;
   rules.image = (tokens, idx, options, env, self) => {

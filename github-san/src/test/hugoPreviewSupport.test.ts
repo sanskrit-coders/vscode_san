@@ -6,8 +6,11 @@ import test from 'node:test';
 import {
   extendMarkdownItForHugo,
   listGalleryImages,
+  MarkdownItBlockRule,
   MarkdownItLike,
   MarkdownItTokenLike,
+  parseTomlFrontmatter,
+  renderTomlFrontmatterHtml,
   resolveHugoMarkdownRef,
   rewriteHtmlHugoRefs,
   toPreviewRelativeHref,
@@ -188,3 +191,92 @@ test(
     }
   },
 );
+
+test('parseTomlFrontmatter and renderTomlFrontmatterHtml handle Hugo +++ metadata across table, codeBlock, and hide modes', () => {
+  const toml = [
+    'title = "+तेङ्कलैकरणम्"',
+    'unicode_script = "devanagari"',
+    'draft = false',
+    'weight = 10',
+    '# inline comment',
+    'tags = [',
+    '  "a",',
+    '  "b",',
+    ']',
+    '[params]',
+    'author = "vishvAsa"',
+  ].join('\n');
+
+  const entries = parseTomlFrontmatter(toml);
+  assert.deepEqual(entries, [
+    ['title', '+तेङ्कलैकरणम्'],
+    ['unicode_script', 'devanagari'],
+    ['draft', false],
+    ['weight', 10],
+    ['tags', ['a', 'b']],
+    ['params.author', 'vishvAsa'],
+  ]);
+
+  const esc = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const tableHtml = renderTomlFrontmatterHtml(toml, 'table', esc, undefined, 'data-line="0"');
+  assert.match(tableHtml, /^<table class="frontmatter" title="Frontmatter" data-line="0"><tbody>/);
+  assert.match(tableHtml, /<th>title<\/th><td>\+तेङ्कलैकरणम्<\/td>/);
+  assert.match(tableHtml, /<th>tags<\/th><td><ul><li>a<\/li><li>b<\/li><\/ul><\/td>/);
+  assert.match(tableHtml, /<th>params\.author<\/th><td>vishvAsa<\/td>/);
+
+  const codeHtml = renderTomlFrontmatterHtml(toml, 'codeBlock', esc);
+  assert.match(codeHtml, /^<pre class="frontmatter hljs" title="Frontmatter"><code class="language-toml">/);
+
+  assert.equal(renderTomlFrontmatterHtml(toml, 'hide', esc), '');
+});
+
+test('extendMarkdownItForHugo registers toml_frontmatter block rule for +++ blocks at line 0', () => {
+  let registeredRule: MarkdownItBlockRule | null = null;
+  let mode: 'table' | 'codeBlock' | 'hide' = 'table';
+  const md: MarkdownItLike = {
+    block: {
+      ruler: {
+        before: (_before, name, fn) => {
+          assert.equal(name, 'toml_frontmatter');
+          registeredRule = fn;
+        },
+      },
+    },
+    renderer: { rules: {} },
+  };
+  extendMarkdownItForHugo(md, (p) => p, () => mode);
+  assert.ok(registeredRule, 'expected toml_frontmatter block rule');
+  const rule = registeredRule as MarkdownItBlockRule;
+
+  const src = '+++\ntitle = "+तेङ्कलैकरणम्"\n+++\n\nBody\n';
+  const bMarks = [0, 4, 28, 32, 33, 38];
+  const eMarks = [3, 27, 31, 32, 37, 38];
+  const tShift = [0, 0, 0, 0, 0, 0];
+  const pushed: MarkdownItTokenLike[] = [];
+  const state = {
+    src,
+    bMarks,
+    eMarks,
+    tShift,
+    line: 0,
+    push: (type: string) => {
+      const tok = makeToken(type);
+      pushed.push(tok);
+      return tok;
+    },
+  };
+
+  assert.equal(rule(state, 1, 5, false), false);
+  assert.equal(rule(state, 0, 5, false), true);
+  assert.equal(state.line, 3);
+  assert.equal(pushed.length, 1);
+  assert.deepEqual(pushed[0].map, [0, 3]);
+  assert.equal(pushed[0].meta?.content, 'title = "+तेङ्कलैकरणम्"');
+
+  const rendered = md.renderer.rules.toml_frontmatter!(pushed, 0, {}, undefined, { renderToken: () => '' });
+  assert.match(rendered, /<table class="frontmatter"/);
+  assert.match(rendered, /<th>title<\/th><td>\+तेङ्कलैकरणम्<\/td>/);
+
+  mode = 'hide';
+  assert.equal(md.renderer.rules.toml_frontmatter!(pushed, 0, {}, undefined, { renderToken: () => '' }), '');
+});
