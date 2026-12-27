@@ -34,6 +34,8 @@ export const REPO_WALK_EXCLUDES = new Set([
   'build',
   // Hugo publish directories (generated site output, never sources or repos).
   'build_github',
+  'build_bitbucket',
+  'agnirahas.bitbucket.org',
   'public',
   'target',
   '.vscode',

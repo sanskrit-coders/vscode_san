@@ -224,3 +224,17 @@ test('mapLimit preserves order with bounded concurrency', async () => {
   assert.deepEqual(out, [2, 4, 6, 8, 10]);
   assert.ok(peak <= 2, `peak concurrency ${peak} exceeded the limit`);
 });
+
+test('discoverRepos excludes build_github, build_bitbucket, and agnirahas.bitbucket.org', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-discover-excl-'));
+  try {
+    for (const dirName of ['realRepo', 'build_github', 'build_bitbucket', 'agnirahas.bitbucket.org']) {
+      const d = path.join(root, dirName);
+      fs.mkdirSync(path.join(d, '.git'), { recursive: true });
+    }
+    const found = discoverRepos(root);
+    assert.deepEqual(found, [path.join(root, 'realRepo')]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
