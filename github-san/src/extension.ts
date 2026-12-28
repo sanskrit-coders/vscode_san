@@ -16,7 +16,12 @@ import {
   isFirstLineChanged,
 } from './diffNavSupport';
 import { parseGitRevQuery, resolveDiffSourcePath } from './diffPathSupport';
-import { extendMarkdownItForHugo, FrontMatterRenderMode, MarkdownItLike } from './hugoPreviewSupport';
+import {
+  extendMarkdownItForHugo,
+  extractHugoDocumentLinks,
+  FrontMatterRenderMode,
+  MarkdownItLike,
+} from './hugoPreviewSupport';
 import {
   DiffPlan,
   launchOrReuseDiffSan,
@@ -495,6 +500,27 @@ export function activate(context: vscode.ExtensionContext): { extendMarkdownIt: 
           return computeDetailsFoldingRanges(lines).map(
             (range) => new vscode.FoldingRange(range.start, range.end, vscode.FoldingRangeKind.Region),
           );
+        },
+      },
+    ),
+    vscode.languages.registerDocumentLinkProvider(
+      { language: 'markdown', scheme: 'file', pattern: '**/*.md' },
+      {
+        provideDocumentLinks(document) {
+          const lines: string[] = [];
+          for (let i = 0; i < document.lineCount; i++) {
+            lines.push(document.lineAt(i).text);
+          }
+          return extractHugoDocumentLinks(lines, document.uri.fsPath).map((hit) => {
+            const range = new vscode.Range(hit.line, hit.startCol, hit.line, hit.endCol);
+            let target = vscode.Uri.file(hit.resolved.fsPath);
+            if (hit.resolved.fragment) {
+              target = target.with({ fragment: hit.resolved.fragment.slice(1) });
+            }
+            const link = new vscode.DocumentLink(range, target);
+            link.tooltip = hit.resolved.fsPath;
+            return link;
+          });
         },
       },
     ),

@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import test from 'node:test';
 import {
   extendMarkdownItForHugo,
+  extractHugoDocumentLinks,
   listGalleryImages,
   MarkdownItBlockRule,
   MarkdownItLike,
@@ -280,3 +281,60 @@ test('extendMarkdownItForHugo registers toml_frontmatter block rule for +++ bloc
   mode = 'hide';
   assert.equal(md.renderer.rules.toml_frontmatter!(pushed, 0, {}, undefined, { renderToken: () => '' }), '');
 });
+
+test('extractHugoDocumentLinks resolves pretty-URL relative links, root-relative Hugo paths, and js_include urls for Ctrl+Click', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-hugo-doclinks-'));
+  try {
+    const site = path.join(root, 'vishvAsa', 'rahaShTippanyaH');
+    const sourceDoc = path.join(site, 'content', 'janaH', 'xetrashaH', 'whatsapp.md');
+    const targetDoc = path.join(site, 'content', 'janaH', 'suvarNaprastha-laxmInArAyaNaH.md');
+    const incStatic = path.join(site, 'static', 'janaH', 'note.md');
+    for (const f of [sourceDoc, targetDoc, incStatic]) {
+      fs.mkdirSync(path.dirname(f), { recursive: true });
+      fs.writeFileSync(f, '', 'utf8');
+    }
+    fs.writeFileSync(path.join(site, 'config.toml'), 'baseURL = "https://agnirahas.bitbucket.io/"\n', 'utf8');
+
+    const lines = [
+      '- [सुवर्णप्रस्थ-लक्ष्मीनारायणः](../../suvarNaprastha-laxmInArAyaNaH/) — note',
+      '<div class="js_include" url="/rahaShTippanyaH/janaH/note.md"> </div>',
+      '```markdown',
+      '[ignored](../../suvarNaprastha-laxmInArAyaNaH/)',
+      '```',
+      '[ext](https://example.com)',
+    ];
+    const hits = extractHugoDocumentLinks(lines, sourceDoc);
+    assert.equal(hits.length, 2);
+    assert.equal(hits[0].line, 0);
+    assert.equal(hits[0].rawUrl, '../../suvarNaprastha-laxmInArAyaNaH/');
+    assert.equal(
+      lines[0].slice(hits[0].startCol, hits[0].endCol),
+      '../../suvarNaprastha-laxmInArAyaNaH/',
+    );
+    assert.equal(hits[0].resolved.fsPath, targetDoc);
+
+    assert.equal(hits[1].line, 1);
+    assert.equal(hits[1].rawUrl, '/rahaShTippanyaH/janaH/note.md');
+    assert.equal(hits[1].resolved.fsPath, incStatic);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const SAMPLE_WHATSAPP_PAGE =
+  '/home/vvasuki/gitland/vishvAsa/rahaShTippanyaH/content/janaH/xetrashaH/whatsapp.md';
+
+test(
+  'real whatsapp.md Ctrl+Click link to ../../suvarNaprastha-laxmInArAyaNaH/ resolves locally',
+  { skip: !fs.existsSync(SAMPLE_WHATSAPP_PAGE) },
+  () => {
+    const lines = fs.readFileSync(SAMPLE_WHATSAPP_PAGE, 'utf8').split(/\r?\n/);
+    const hits = extractHugoDocumentLinks(lines, SAMPLE_WHATSAPP_PAGE);
+    const hit = hits.find((h) => h.rawUrl === '../../suvarNaprastha-laxmInArAyaNaH/');
+    assert.ok(hit, 'expected ../../suvarNaprastha-laxmInArAyaNaH/ link to be extracted');
+    assert.equal(
+      hit.resolved.fsPath,
+      '/home/vvasuki/gitland/vishvAsa/rahaShTippanyaH/content/janaH/suvarNaprastha-laxmInArAyaNaH.md',
+    );
+  },
+);

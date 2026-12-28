@@ -828,3 +828,155 @@ export function extendMarkdownItForHugo(
 
   return md;
 }
+
+export interface HugoDocumentLinkHit {
+  readonly line: number;
+  readonly startCol: number;
+  readonly endCol: number;
+  readonly rawUrl: string;
+  readonly resolved: ResolvedHugoRef;
+}
+
+function scanMarkdownInlineTargets(lineText: string): Array<{ startCol: number; endCol: number; rawUrl: string }> {
+  const hits: Array<{ startCol: number; endCol: number; rawUrl: string }> = [];
+  for (let i = 0; i < lineText.length - 1; i++) {
+    if (lineText[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (lineText[i] !== ']' || lineText[i + 1] !== '(') {
+      continue;
+    }
+    let pos = i + 2;
+    while (pos < lineText.length && (lineText[pos] === ' ' || lineText[pos] === '\t')) {
+      pos += 1;
+    }
+    if (pos >= lineText.length) {
+      continue;
+    }
+    let urlStart = pos;
+    let urlEnd = pos;
+    if (lineText[pos] === '<') {
+      urlStart = pos + 1;
+      const closeAngle = lineText.indexOf('>', urlStart);
+      if (closeAngle < 0) {
+        continue;
+      }
+      urlEnd = closeAngle;
+      const closeParen = lineText.indexOf(')', closeAngle + 1);
+      if (closeParen < 0) {
+        continue;
+      }
+      i = closeParen;
+    } else {
+      let depth = 0;
+      let p = pos;
+      let closed = false;
+      while (p < lineText.length) {
+        const ch = lineText[p];
+        if (ch === '\\') {
+          p += 2;
+          continue;
+        }
+        if (ch === '(') {
+          depth += 1;
+        } else if (ch === ')') {
+          if (depth === 0) {
+            urlEnd = p;
+            closed = true;
+            i = p;
+            break;
+          }
+          depth -= 1;
+        } else if (ch === ' ' || ch === '\t') {
+          urlEnd = p;
+          closed = lineText.indexOf(')', p) >= 0;
+          if (closed) {
+            i = lineText.indexOf(')', p);
+          }
+          break;
+        }
+        p += 1;
+      }
+      if (!closed) {
+        continue;
+      }
+    }
+    if (urlEnd > urlStart) {
+      hits.push({ startCol: urlStart, endCol: urlEnd, rawUrl: lineText.slice(urlStart, urlEnd) });
+    }
+  }
+  return hits;
+}
+
+/**
+ * Extracts Hugo-resolvable link and image ranges from Markdown lines so
+ * `Ctrl+Click` in the VS Code editor jumps directly to the Hugo target file.
+ */
+export function extractHugoDocumentLinks(
+  lines: readonly string[],
+  currentFilePath: string,
+): HugoDocumentLinkHit[] {
+  const results: HugoDocumentLinkHit[] = [];
+  let inFence: string | null = null;
+  const htmlAttrRe = /<(?:a|img|div)\b[^>]*?\b(?:href|src|url)=(['"])([^'"]+)\1/gi;
+  const refDefRe = /^\s*\[[^\]]+\]:\s*<?([^\s>]+)>?/;
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx];
+    const fenceMatch = /^\s*(```+|~~~+)/.exec(line);
+    if (fenceMatch) {
+      const markerChar = fenceMatch[1][0];
+      if (!inFence) {
+        inFence = markerChar;
+      } else if (inFence === markerChar) {
+        inFence = null;
+      }
+      continue;
+    }
+    if (inFence) {
+      continue;
+    }
+
+    for (const hit of scanMarkdownInlineTargets(line)) {
+      const resolved = resolveHugoMarkdownRef(hit.rawUrl, currentFilePath);
+      if (resolved) {
+        results.push({ line: lineIdx, ...hit, resolved });
+      }
+    }
+
+    const refMatch = refDefRe.exec(line);
+    if (refMatch && refMatch[1]) {
+      const rawUrl = refMatch[1];
+      const startCol = line.indexOf(rawUrl, refMatch.index);
+      if (startCol >= 0) {
+        const resolved = resolveHugoMarkdownRef(rawUrl, currentFilePath);
+        if (resolved) {
+          results.push({ line: lineIdx, startCol, endCol: startCol + rawUrl.length, rawUrl, resolved });
+        }
+      }
+    }
+
+    htmlAttrRe.lastIndex = 0;
+    let hm: RegExpExecArray | null;
+    while ((hm = htmlAttrRe.exec(line)) !== null) {
+      const tag = hm[0];
+      if (tag.toLowerCase().startsWith('<div') && !/\bjs_include\b/i.test(tag)) {
+        continue;
+      }
+      const rawUrl = hm[2];
+      const quote = hm[1];
+      const attrOffset = tag.lastIndexOf(`${quote}${rawUrl}${quote}`);
+      if (attrOffset < 0) {
+        continue;
+      }
+      const startCol = hm.index + attrOffset + 1;
+      const resolved = resolveHugoMarkdownRef(rawUrl, currentFilePath);
+      if (resolved) {
+        results.push({ line: lineIdx, startCol, endCol: startCol + rawUrl.length, rawUrl, resolved });
+      }
+    }
+  }
+
+  return results;
+}
