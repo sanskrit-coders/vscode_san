@@ -80,4 +80,12 @@ test('repository and changes views are webviews in the source control container'
   const properties = pkg.contributes?.configuration?.properties ?? {};
   assert.equal(properties['githubSan.repoTreeDepth']?.default, 6);
   assert.equal(properties['githubSan.repoTreeMaxRepos']?.default, 300);
+
+  for (const menuId of ['editor/context', 'editor/title/context']) {
+    const entries: MenuEntry[] = pkg.contributes?.menus?.[menuId] ?? [];
+    assert.ok(
+      entries.some((m) => m.command === 'githubSan.pullRepo' && (m.when ?? '').includes('resourceScheme == file')),
+      `expected githubSan.pullRepo on ${menuId}`,
+    );
+  }
 });
