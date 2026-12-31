@@ -1,3 +1,4 @@
+import { execFile, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { findGitLocation, runGitWithOptions } from './gitHubUrlResolver';
@@ -264,6 +265,201 @@ export function discoverRepos(root: string, maxDepth = 6, exclude: Set<string> =
     }
   }
   return repos.sort();
+}
+
+const RUST_CORE_TIMEOUT_MS = 60_000;
+
+export function resolveRustCoreBinary(explicitBin?: string): string | null {
+  if (explicitBin) {
+    return fs.existsSync(explicitBin) ? explicitBin : null;
+  }
+  const exe = process.platform === 'win32' ? 'github-san-core.exe' : 'github-san-core';
+  const extRoot = path.resolve(__dirname, '..');
+  for (const cand of [
+    path.join(extRoot, 'bin', exe),
+    path.join(extRoot, 'core', 'target', 'release', exe),
+  ]) {
+    try {
+      if (fs.statSync(cand).isFile()) {
+        return cand;
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null;
+}
+
+function execRustCoreJson<T>(binPath: string, args: string[], stdinText?: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    if (stdinText !== undefined) {
+      const child = spawn(binPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error(`Timed out running ${path.basename(binPath)} ${args[0] ?? ''}`));
+      }, RUST_CORE_TIMEOUT_MS);
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code) => {
+        clearTimeout(timer);
+        if (code !== 0) {
+          reject(new Error(stderr.trim() || `github-san-core exited with code ${code}`));
+          return;
+        }
+        try {
+          resolve(JSON.parse(stdout) as T);
+        } catch (err) {
+          reject(err);
+        }
+      });
+      child.stdin.end(stdinText, 'utf8');
+      return;
+    }
+
+    execFile(
+      binPath,
+      args,
+      { timeout: RUST_CORE_TIMEOUT_MS, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) {
+          reject(new Error(stderr?.trim() || err.message));
+          return;
+        }
+        try {
+          resolve(JSON.parse(stdout) as T);
+        } catch (parseErr) {
+          reject(parseErr);
+        }
+      },
+    );
+  });
+}
+
+export async function discoverReposFast(
+  roots: readonly string[],
+  maxDepth = 6,
+  exclude: Set<string> = REPO_WALK_EXCLUDES,
+  explicitBin?: string,
+): Promise<string[]> {
+  if (roots.length === 0) {
+    return [];
+  }
+  const bin = resolveRustCoreBinary(explicitBin);
+  if (bin) {
+    try {
+      const res = await execRustCoreJson<{ repos: string[] }>(bin, [
+        'discover',
+        '--max-depth',
+        String(maxDepth),
+        '--exclude',
+        Array.from(exclude).join(','),
+        ...roots,
+      ]);
+      if (Array.isArray(res.repos)) {
+        return res.repos;
+      }
+    } catch {
+      // Fall back to JS implementation on helper failure.
+    }
+  }
+  const found: string[] = [];
+  for (const root of roots) {
+    found.push(...discoverRepos(root, maxDepth, exclude));
+  }
+  return [...new Set(found)].sort();
+}
+
+export async function getRepoStatusesFast(
+  repos: readonly string[],
+  explicitBin?: string,
+): Promise<Map<string, RepoSyncState>> {
+  if (repos.length === 0) {
+    return new Map();
+  }
+  const bin = resolveRustCoreBinary(explicitBin);
+  if (bin) {
+    try {
+      const res = await execRustCoreJson<{ statuses: Record<string, RepoSyncState> }>(
+        bin,
+        ['status'],
+        repos.join('\n'),
+      );
+      if (res && res.statuses && typeof res.statuses === 'object') {
+        return new Map(Object.entries(res.statuses));
+      }
+    } catch {
+      // Fall back to JS implementation on helper failure.
+    }
+  }
+  const results = await mapLimit(repos, 8, async (repoRoot) => {
+    try {
+      return { repoRoot, state: await getRepoStatus(repoRoot) };
+    } catch {
+      return null;
+    }
+  });
+  const next = new Map<string, RepoSyncState>();
+  for (const result of results) {
+    if (result) {
+      next.set(result.repoRoot, result.state);
+    }
+  }
+  return next;
+}
+
+export async function rescanReposFast(
+  roots: readonly string[],
+  maxDepth = 6,
+  maxRepos = 300,
+  exclude: Set<string> = REPO_WALK_EXCLUDES,
+  explicitBin?: string,
+): Promise<{ repos: string[]; statuses: Map<string, RepoSyncState> }> {
+  const capped = Math.max(1, maxRepos);
+  if (roots.length === 0) {
+    return { repos: [], statuses: new Map() };
+  }
+  const bin = resolveRustCoreBinary(explicitBin);
+  if (bin) {
+    try {
+      const res = await execRustCoreJson<{ repos: string[]; statuses: Record<string, RepoSyncState> }>(bin, [
+        'rescan',
+        '--max-depth',
+        String(maxDepth),
+        '--max-repos',
+        String(capped),
+        '--exclude',
+        Array.from(exclude).join(','),
+        ...roots,
+      ]);
+      if (Array.isArray(res.repos) && res.statuses && typeof res.statuses === 'object') {
+        return {
+          repos: res.repos,
+          statuses: new Map(Object.entries(res.statuses)),
+        };
+      }
+    } catch {
+      // Fall back to JS implementation on helper failure.
+    }
+  }
+  const found: string[] = [];
+  for (const root of roots) {
+    found.push(...discoverRepos(root, maxDepth, exclude));
+  }
+  const repos = [...new Set(found)].sort().slice(0, capped);
+  const statuses = await getRepoStatusesFast(repos, '');
+  return { repos, statuses };
 }
 
 export interface FileTreeDir {

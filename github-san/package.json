@@ -2,7 +2,7 @@
   "name": "github-san",
   "displayName": "Github-san tools",
   "description": "Open files and folders inside Git submodules, worktrees, and multi-root repositories on GitHub, auto-push ahead Git submodules silently when push.recurseSubmodules is unset (or enable global push.recurseSubmodules=on-demand and pre-push hook), and launch Sanskrit-aware diffs with diff_san (pip install local-diff-san; see https://github.com/sanskrit-coders/diff_san/blob/master/local_diff/README.md).",
-  "version": "1.19.22",
+  "version": "1.19.23",
   "publisher": "sanskrit-coders",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -705,12 +705,13 @@
     ]
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
+    "vscode:prepublish": "npm run compile && npm run build:rust",
     "compile": "tsc -p ./",
+    "build:rust": "cd core && CARGO_BUILD_JOBS=2 cargo build --release --offline && mkdir -p ../bin && cp target/release/github-san-core ../bin/github-san-core",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile",
     "test": "node --test out/test/*.test.js",
-    "package": "npm run compile && mkdir -p build && npx --yes @vscode/vsce@2.28.0 package --no-dependencies -o build/github-san-1.19.22.vsix"
+    "package": "npm run compile && npm run build:rust && mkdir -p build && npx --yes @vscode/vsce@2.28.0 package --no-dependencies -o build/github-san-1.19.23.vsix"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

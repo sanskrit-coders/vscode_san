@@ -10,3 +10,4 @@ tsconfig.json
 .gitignore
 build/**
 **/*.vsix
+core/**

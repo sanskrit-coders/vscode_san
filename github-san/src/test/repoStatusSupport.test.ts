@@ -9,11 +9,16 @@ import {
   buildFileTree,
   buildRepoTree,
   discoverRepos,
+  discoverReposFast,
   fileUnderSubdir,
   getRepoStatus,
+  getRepoStatusesFast,
   mapLimit,
   matchScope,
   parseStatusPorcelainZB,
+  REPO_WALK_EXCLUDES,
+  rescanReposFast,
+  resolveRustCoreBinary,
   scopeSubdir,
 } from '../repoStatusSupport';
 
@@ -234,6 +239,53 @@ test('discoverRepos excludes build_github, build_bitbucket, and agnirahas.bitbuc
     }
     const found = discoverRepos(root);
     assert.deepEqual(found, [path.join(root, 'realRepo')]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('discoverReposFast, getRepoStatusesFast, and rescanReposFast match JS parity with and without Rust core', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'github-san-rust-core-'));
+  try {
+    const bare = path.join(root, 'remote.git');
+    const repo1 = path.join(root, 'repo1');
+    const sub = path.join(root, 'nested', 'sub');
+    fs.mkdirSync(bare, { recursive: true });
+    fs.mkdirSync(path.dirname(sub), { recursive: true });
+    execFileSync('git', ['init', '--bare', '-b', 'main', bare]);
+    execFileSync('git', ['clone', bare, repo1]);
+    execFileSync('git', ['-C', repo1, 'config', 'user.email', 't@example.com']);
+    execFileSync('git', ['-C', repo1, 'config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(repo1, 'a.md'), 'hi\n', 'utf8');
+    execFileSync('git', ['-C', repo1, 'add', 'a.md']);
+    execFileSync('git', ['-C', repo1, 'commit', '-m', 'init']);
+    execFileSync('git', ['-C', repo1, 'push', '-u', 'origin', 'main']);
+    fs.writeFileSync(path.join(repo1, 'a.md'), 'dirty\n', 'utf8');
+    fs.writeFileSync(path.join(repo1, 'new.md'), 'untracked\n', 'utf8');
+
+    execFileSync('git', ['init', '-b', 'main', sub]);
+    execFileSync('git', ['-C', sub, 'config', 'user.email', 't@example.com']);
+    execFileSync('git', ['-C', sub, 'config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(sub, 's.md'), 's\n', 'utf8');
+    execFileSync('git', ['-C', sub, 'add', 's.md']);
+
+    const jsRepos = discoverRepos(root);
+    const fallbackRescan = await rescanReposFast([root], 6, 300, REPO_WALK_EXCLUDES, '/nonexistent/bin');
+    assert.deepEqual(fallbackRescan.repos, jsRepos);
+    assert.equal(fallbackRescan.statuses.get(repo1)?.unstaged, 1);
+    assert.equal(fallbackRescan.statuses.get(repo1)?.untracked, 1);
+    assert.equal(fallbackRescan.statuses.get(sub)?.staged, 1);
+
+    const rustBin = resolveRustCoreBinary();
+    assert.ok(rustBin, 'expected built github-san-core binary to exist');
+    const rustRepos = await discoverReposFast([root], 6, REPO_WALK_EXCLUDES, rustBin);
+    assert.deepEqual(rustRepos, jsRepos);
+    const rustStatuses = await getRepoStatusesFast(rustRepos, rustBin);
+    assert.deepEqual(rustStatuses.get(repo1), await getRepoStatus(repo1));
+    assert.deepEqual(rustStatuses.get(sub), await getRepoStatus(sub));
+    const rustRescan = await rescanReposFast([root], 6, 300, REPO_WALK_EXCLUDES, rustBin);
+    assert.deepEqual(rustRescan.repos, jsRepos);
+    assert.deepEqual(rustRescan.statuses.get(repo1), await getRepoStatus(repo1));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

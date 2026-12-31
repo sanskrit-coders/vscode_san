@@ -5,6 +5,8 @@ out/
 */out/
 *.vsix
 */build/
+*/bin/
+*/core/target/
 
 # IDE & OS metadata
 .vscode/

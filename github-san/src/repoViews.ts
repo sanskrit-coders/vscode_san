@@ -19,13 +19,14 @@ import {
 import {
   buildCommitSummary,
   buildRepoTree,
-  discoverRepos,
   fileUnderSubdir,
-  getRepoStatus,
+  getRepoStatusesFast,
   mapLimit,
   matchScope,
+  REPO_WALK_EXCLUDES,
   RepoDirNode,
   RepoSyncState,
+  rescanReposFast,
   scopeSubdir,
 } from './repoStatusSupport';
 import {
@@ -368,15 +369,24 @@ export class RepoScopeController implements vscode.Disposable {
     const config = vscode.workspace.getConfiguration('githubSan');
     const maxDepth = config.get<number>('repoTreeDepth', 6);
     const maxRepos = config.get<number>('repoTreeMaxRepos', 300);
-    const found: string[] = [];
-    for (const root of this.workspaceRoots) {
-      found.push(...discoverRepos(root, maxDepth));
-    }
-    this.repos = [...new Set(found)].sort().slice(0, Math.max(1, maxRepos));
+    const { repos, statuses } = await rescanReposFast(
+      this.workspaceRoots,
+      maxDepth,
+      maxRepos,
+      REPO_WALK_EXCLUDES,
+    );
+    this.repos = repos;
     if (this.scope && !this.repos.some((r) => isUnderScope(r, this.scope))) {
       this.scope = null;
     }
-    await this.refreshStatuses();
+    for (const [root, state] of this.statuses) {
+      if (!statuses.has(root) && this.repos.includes(root)) {
+        statuses.set(root, state);
+      }
+    }
+    this.statuses = statuses;
+    this.pushRepoData();
+    await this.renderChanges();
   }
 
   async refreshStatuses(): Promise<void> {
@@ -386,19 +396,7 @@ export class RepoScopeController implements vscode.Disposable {
     }
     this.refreshing = true;
     try {
-      const results = await mapLimit(this.repos, 8, async (repoRoot) => {
-        try {
-          return { repoRoot, state: await getRepoStatus(repoRoot) };
-        } catch {
-          return null;
-        }
-      });
-      const next = new Map<string, RepoSyncState>();
-      for (const result of results) {
-        if (result) {
-          next.set(result.repoRoot, result.state);
-        }
-      }
+      const next = await getRepoStatusesFast(this.repos);
       for (const [root, state] of this.statuses) {
         if (!next.has(root) && this.repos.includes(root)) {
           next.set(root, state);
